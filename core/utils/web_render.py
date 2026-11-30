@@ -1,4 +1,7 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+from typing import Iterator
 from urllib.parse import urlsplit, urlunsplit
 
 from akari_bot_webrender.functions.exceptions import ElementNotFound
@@ -64,6 +67,31 @@ async def _element_failure_diagnostics(page, elements) -> dict:
 
 
 class DiagnosticWebRender(WebRender):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._request_user_agent: ContextVar[str | None] = ContextVar(
+            f"web_render_user_agent_{id(self)}", default=None
+        )
+        new_page = self.browser.new_page
+
+        # 依赖库不提供逐页 UA 参数，需在 render_page 发起导航前设置请求头。
+        async def new_page_with_user_agent(*page_args, **page_kwargs):
+            page = await new_page(*page_args, **page_kwargs)
+            user_agent = self._request_user_agent.get()
+            if user_agent:
+                await page.set_extra_http_headers({"User-Agent": user_agent})
+            return page
+
+        self.browser.new_page = new_page_with_user_agent
+
+    @contextmanager
+    def use_user_agent(self, user_agent: str | None) -> Iterator[None]:
+        token = self._request_user_agent.set(user_agent)
+        try:
+            yield
+        finally:
+            self._request_user_agent.reset(token)
+
     async def select_element_and_screenshot(
         self,
         elements,
@@ -87,6 +115,7 @@ class DiagnosticWebRender(WebRender):
         except ElementNotFound:
             try:
                 details = await _element_failure_diagnostics(page, elements)
+                details["request_user_agent_header"] = self._request_user_agent.get()
             except Exception as error:
                 Logger.warning(
                     f"[WebRender] Failed to collect ElementNotFound diagnostics: "

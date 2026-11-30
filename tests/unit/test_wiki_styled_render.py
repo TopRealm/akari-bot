@@ -265,6 +265,22 @@ async def _test_page_render_has_no_fallback_watermark():
     return True
 
 
+async def _test_web_render_uses_configured_user_agent():
+    captured = {}
+
+    async def element_screenshot(options):
+        captured["user_agent"] = screenshot_image.web_render._request_user_agent.get()
+        return _image_data()
+
+    with (
+        mock_config(WikiConfig, wiki_bot_user_agent="AkariBot-test/1.0"),
+        patch.object(screenshot_image.web_render, "element_screenshot", new=element_screenshot),
+    ):
+        result = await screenshot_image.generate_screenshot_v2(LINK)
+
+    return bool(result) and captured["user_agent"] == "AkariBot-test/1.0"
+
+
 async def _test_api_failure_after_original_failure():
     failures = [
         RuntimeError("API unavailable"),
@@ -426,6 +442,7 @@ async def test_wiki_styled_render(tester: Tester):
     await tester.test(
         _test_inline_images_without_user_agent_preserves_browser_requests, "未配置 User-Agent 时保持浏览器原有资源请求"
     )
+    await tester.test(_test_web_render_uses_configured_user_agent, "网页截图浏览器请求使用 Wiki 配置的 User-Agent")
     await tester.test(_test_page_render_has_no_fallback_watermark, "页面渲染不添加回退水印，本地装配渲染标注回退")
     await tester.test(_test_api_failure_after_original_failure, "原有渲染失败后 API 错误返回失败")
     await tester.test(_test_render_failure_fallback, "原有渲染失败后使用 API HTML 渲染")

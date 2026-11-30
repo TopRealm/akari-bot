@@ -146,16 +146,17 @@ async def generate_screenshot(
                 wiki.wiki_info = wiki_info
                 async with asyncio.timeout(15):
                     diff_data = await fetch_diff(wiki, diff_target)
-            images = await web_render.element_screenshot(
-                ElementScreenshotOptions(
-                    content=diff_document(diff_data, wiki_info.name, Locale(locale)),
-                    element=".wiki-diff",
-                    width=1200,
-                    counttime=False,
-                    locale=locale,
-                    stealth=False,
+            with web_render.use_user_agent(WikiConfig.wiki_bot_user_agent):
+                images = await web_render.element_screenshot(
+                    ElementScreenshotOptions(
+                        content=diff_document(diff_data, wiki_info.name, Locale(locale)),
+                        element=".wiki-diff",
+                        width=1200,
+                        counttime=False,
+                        locale=locale,
+                        stealth=False,
+                    )
                 )
-            )
             return cb64imglst(images) if images else False
         except Exception:
             Logger.exception("Failed to render Wiki comparison from API: ")
@@ -278,37 +279,35 @@ async def generate_screenshot_v2(
         elements_ += element
     # content 仅用于本地装配的 API HTML，属于渲染回退，需在图片上标注。
     custom_watermark_info = " " + Locale(locale).t("wiki.message.render.fallback") if content else ""
-    if not section:
-        if allow_special_page and content_mode:
-            elements_.insert(0, ".mw-body-content")
-        if allow_special_page and not content_mode:
-            elements_.insert(0, ".diff")
-        Logger.info("[WebRender] Generating element screenshot...")
-        imgs = await web_render.element_screenshot(
-            ElementScreenshotOptions(
-                url=None if content else page_link,
-                content=content,
-                element=elements_,
-                locale=locale,
-                stealth=False,
-                custom_watermark_info=custom_watermark_info,
+    with web_render.use_user_agent(WikiConfig.wiki_bot_user_agent):
+        if not section:
+            if allow_special_page and content_mode:
+                elements_.insert(0, ".mw-body-content")
+            if allow_special_page and not content_mode:
+                elements_.insert(0, ".diff")
+            Logger.info("[WebRender] Generating element screenshot...")
+            imgs = await web_render.element_screenshot(
+                ElementScreenshotOptions(
+                    url=None if content else page_link,
+                    content=content,
+                    element=elements_,
+                    locale=locale,
+                    stealth=False,
+                    custom_watermark_info=custom_watermark_info,
+                )
             )
-        )
-        if not imgs:
-            Logger.error("[WebRender] Generation Failed.")
-            return False
-    else:
-        Logger.info("[WebRender] Generating section screenshot...")
-        imgs = await web_render.section_screenshot(
-            SectionScreenshotOptions(
-                url=None if content else page_link,
-                content=content,
-                section=section,
-                locale=locale,
-                stealth=False,
-                custom_watermark_info=custom_watermark_info,
+        else:
+            Logger.info("[WebRender] Generating section screenshot...")
+            imgs = await web_render.section_screenshot(
+                SectionScreenshotOptions(
+                    url=None if content else page_link,
+                    content=content,
+                    section=section,
+                    locale=locale,
+                    stealth=False,
+                    custom_watermark_info=custom_watermark_info,
+                )
             )
-        )
         if not imgs:
             Logger.error("[WebRender] Generation Failed.")
             return False
