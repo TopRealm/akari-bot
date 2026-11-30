@@ -1,5 +1,6 @@
 {
     "config.comments.module_wiki.wiki_allowlist_url": "Wiki API 加入全局 URL 允许列表的申请网址。",
+    "config.comments.module_wiki.wiki_bot_user_agent": "Wiki 机器人账号登录请求使用的 User-Agent。留空时使用 HTTP 客户端默认值。",
     "tos.message.reason.too_many_redirects": "使机器人重定向页面的次数过多。",
     "tos.message.reason.wiki_abuse": "一次性查询的页面超过 15 个。",
     "wiki.help": "查询一个 Wiki 页面。",

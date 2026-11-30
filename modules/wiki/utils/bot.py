@@ -1,6 +1,7 @@
 import httpx
 
 from core.logger import Logger
+from modules.wiki.config import WikiConfig
 from modules.wiki.database.models import WikiBotAccountList
 
 
@@ -20,7 +21,8 @@ class BotAccount:
             "lgpassword": password,
             "format": "json",
         }
-        async with httpx.AsyncClient() as client:
+        headers = {"User-Agent": WikiConfig.wiki_bot_user_agent} if WikiConfig.wiki_bot_user_agent else None
+        async with httpx.AsyncClient(headers=headers) as client:
             resp = await client.get(lgtoken_url)
             if resp.status_code != 200:
                 raise LoginFailed(resp.text)
