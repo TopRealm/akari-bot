@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import re
 import uuid
 from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
@@ -13,11 +14,53 @@ from core.logger import Logger
 from core.utils.http import get_url
 from core.utils.image import cb64imglst
 from core.utils.web_render import web_render, ElementScreenshotOptions
+from modules.wiki.config import WikiConfig
 from .diff import DiffError, parse_diff_target, fetch_diff, diff_document
 from .mapping import generate_screenshot_v2_blocklist, infobox_elements
+from .preview_render import PreviewRequests
 from .wikilib import WikiInfo, WikiLib
 
 _PAGE_RENDER_TIMEOUT = 15
+
+
+def _render_headers(headers: dict | None) -> dict | None:
+    result = dict(headers) if headers is not None else None
+    if WikiConfig.wiki_bot_user_agent:
+        result = {key: value for key, value in (result or {}).items() if key.lower() != "user-agent"}
+        result["User-Agent"] = WikiConfig.wiki_bot_user_agent
+    return result
+
+
+async def _inline_wiki_images(content: str, page_link: str, wiki_info: WikiInfo, headers: dict | None) -> str:
+    headers = _render_headers(headers) or {}
+    if not any(key.lower() == "user-agent" and value for key, value in headers.items()):
+        return content
+
+    soup = BeautifulSoup(content, "html.parser")
+    async with PreviewRequests(wiki_info.api, wiki_info.realurl, headers) as requests:
+        for image in soup.find_all("img"):
+            source = image.get("src")
+            if not isinstance(source, str) or not source or source.startswith("data:"):
+                continue
+            image_url = urljoin(page_link, source)
+            try:
+                requests.allow_resource(image_url)
+                data, content_type, _ = await requests.fetch(image_url, "image")
+                mime_type = content_type.split(";", 1)[0].strip().lower()
+                if not mime_type.startswith("image/"):
+                    raise ValueError(f"Expected an image response, got {content_type}")
+            except Exception as error:
+                requests.mark_warning("image resource failed to load", url=image_url, kind="image", error=error)
+                continue
+
+            image["src"] = f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}"
+            image.attrs.pop("srcset", None)
+            picture = image.find_parent("picture")
+            if picture:
+                for source_tag in picture.find_all("source"):
+                    source_tag.attrs.pop("srcset", None)
+
+    return str(soup)
 
 
 def _styled_document(parsed: dict, page_link: str) -> str | None:
@@ -89,6 +132,7 @@ async def generate_screenshot(
     locale: str = "zh_cn",
     diff_data: dict | None = None,
 ) -> list[PILImage.Image] | bool:
+    headers = _render_headers(headers)
     try:
         diff_target = parse_diff_target(page_link, wiki_info)
     except DiffError:
@@ -188,6 +232,7 @@ async def _generate_styled_api_screenshot(
     target = _parse_target(page_link, wiki_info, title)
     if not wiki_info.api or not target:
         return False
+    headers = _render_headers(headers)
     try:
         wiki = WikiLib(wiki_info.api, headers=headers, locale=locale)
         wiki.wiki_info = wiki_info
@@ -203,6 +248,7 @@ async def _generate_styled_api_screenshot(
             content = _styled_document(response.get("parse", {}), page_link)
         if not content:
             return False
+        content = await _inline_wiki_images(content, page_link, wiki_info, headers)
         return await generate_screenshot_v2(
             page_link,
             section=section,

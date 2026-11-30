@@ -7,7 +7,8 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from PIL import Image
 
-from core.tester import func_case, Tester
+from core.tester import func_case, Tester, mock_config
+from modules.wiki.config import WikiConfig
 from modules.wiki.utils import screenshot_image
 from modules.wiki.utils.screenshot_image import _parse_target, _styled_document, generate_screenshot
 from modules.wiki.utils.wikilib import WikiInfo, WikiLib
@@ -145,6 +146,104 @@ async def _test_styled_screenshot_options():
         "page": "Test",
     }
     assert all(call["useskin"] == "timeless" for call in calls)
+    return True
+
+
+async def _test_styled_fallback_propagates_configured_user_agent():
+    info, headers = _info(), {"Accept-Language": "zh-CN"}
+    captured = {}
+
+    async def get_json(wiki, **kwargs):
+        captured["api_headers"] = wiki.headers
+        return _response()
+
+    async def inline_images(content, page_link, wiki_info, request_headers):
+        captured["resource_headers"] = request_headers
+        return content
+
+    with (
+        mock_config(WikiConfig, wiki_bot_user_agent="AkariBot-test/1.0"),
+        patch.object(WikiLib, "get_json", new=get_json),
+        patch.object(screenshot_image, "_inline_wiki_images", new=inline_images),
+        patch.object(screenshot_image, "generate_screenshot_v2", new=AsyncMock(return_value=["rendered"])),
+    ):
+        result = await screenshot_image._generate_styled_api_screenshot(
+            LINK,
+            info,
+            title="Test",
+            headers=headers,
+            section=None,
+            allow_special_page=False,
+            content_mode=False,
+            locale="zh_cn",
+        )
+
+    expected_headers = {**headers, "User-Agent": "AkariBot-test/1.0"}
+    assert result == ["rendered"]
+    assert captured == {"api_headers": expected_headers, "resource_headers": expected_headers}
+    return True
+
+
+async def _test_inline_images_with_configured_user_agent():
+    instances = []
+
+    class Requests:
+        def __init__(self, api, site, headers):
+            self.headers = headers
+            self.allowed = []
+            self.warnings = []
+            instances.append(self)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        def allow_resource(self, url):
+            self.allowed.append(url)
+
+        async def fetch(self, url, kind):
+            assert kind == "image"
+            if url.endswith("/blocked.png"):
+                return b"<html>WAF challenge</html>", "text/html", url
+            return b"png-data", "image/png", url
+
+        def mark_warning(self, reason, **kwargs):
+            self.warnings.append((reason, kwargs))
+
+    content = (
+        '<html><body><picture><source srcset="/images/large.png 2x">'
+        '<img src="/images/test.png" srcset="/images/retina.png 2x"></picture>'
+        '<img src="/images/blocked.png"></body></html>'
+    )
+    with (
+        mock_config(WikiConfig, wiki_bot_user_agent="AkariBot-test/1.0"),
+        patch.object(screenshot_image, "PreviewRequests", Requests),
+    ):
+        rendered = await screenshot_image._inline_wiki_images(content, LINK, _info(), {})
+
+    soup = BeautifulSoup(rendered, "html.parser")
+    images = soup.find_all("img")
+    assert instances[0].headers["User-Agent"] == "AkariBot-test/1.0"
+    assert instances[0].allowed == [
+        "https://example.org/images/test.png",
+        "https://example.org/images/blocked.png",
+    ]
+    assert images[0]["src"] == "data:image/png;base64,cG5nLWRhdGE="
+    assert not images[0].has_attr("srcset") and not soup.source.has_attr("srcset")
+    assert images[1]["src"] == "/images/blocked.png"
+    assert instances[0].warnings and "image resource failed to load" in instances[0].warnings[0][0]
+    return True
+
+
+async def _test_inline_images_without_user_agent_preserves_browser_requests():
+    content = '<img src="/images/test.png">'
+    with (
+        mock_config(WikiConfig, wiki_bot_user_agent=""),
+        patch.object(screenshot_image, "PreviewRequests", side_effect=AssertionError("unexpected resource fetch")),
+    ):
+        assert await screenshot_image._inline_wiki_images(content, LINK, _info(), {}) == content
     return True
 
 
@@ -318,6 +417,15 @@ async def test_wiki_styled_render(tester: Tester):
     await tester.test(_test_invalid_documents, "正文或样式入口缺失时拒绝 API 文档")
     await tester.test(_test_parse_targets, "正确定位标题与 pageid，绕过特殊页面和行为参数")
     await tester.test(_test_styled_screenshot_options, "信息框、正文和章节通过 content 渲染")
+    await tester.test(
+        _test_styled_fallback_propagates_configured_user_agent, "截图 API 回退及资源请求共用已配置的 User-Agent"
+    )
+    await tester.test(
+        _test_inline_images_with_configured_user_agent, "图片资源按配置的 User-Agent 下载并内联，拒绝 WAF HTML 响应"
+    )
+    await tester.test(
+        _test_inline_images_without_user_agent_preserves_browser_requests, "未配置 User-Agent 时保持浏览器原有资源请求"
+    )
     await tester.test(_test_page_render_has_no_fallback_watermark, "页面渲染不添加回退水印，本地装配渲染标注回退")
     await tester.test(_test_api_failure_after_original_failure, "原有渲染失败后 API 错误返回失败")
     await tester.test(_test_render_failure_fallback, "原有渲染失败后使用 API HTML 渲染")
