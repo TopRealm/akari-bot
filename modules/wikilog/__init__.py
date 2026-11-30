@@ -447,7 +447,9 @@ async def _():
                 if wiki not in matched_logs[id_]:
                     matched_logs[id_][wiki] = {"AbuseLog": [], "RecentChanges": []}
                 use_bot = fetches[id_][wiki]["use_bot"]
-                query_wiki = WikiLib(wiki)
+                user_agent = WikiConfig.wiki_bot_user_agent
+                headers = {"User-Agent": user_agent} if user_agent else None
+                query_wiki = WikiLib(wiki, headers=headers)
                 await query_wiki.fixup_wiki_info()
                 Logger.debug(query_wiki.wiki_info.api)
                 if fetches[id_][wiki]["AbuseLog"]["enable"]:
