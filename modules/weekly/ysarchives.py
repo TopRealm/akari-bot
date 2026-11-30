@@ -1,4 +1,4 @@
-from core.config import Config
+from core.builtins.config import Config
 
 from .rss_utils import fetch_latest_entry
 
