@@ -1,5 +1,7 @@
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
+from akari_bot_webrender.functions.exceptions import ElementNotFound
 from akari_bot_webrender.functions.main import WebRender
 from akari_bot_webrender.functions.options import (
     ElementScreenshotOptions,
@@ -23,7 +25,79 @@ web_render_browser = WebRenderConfig.browser_type
 browser_executable_path = WebRenderConfig.browser_executable_path
 remote_only = WebRenderConfig.remote_only
 
-web_render = WebRender(
+
+def _redact_web_render_url(url: str) -> str:
+    if not url:
+        return ""
+    parsed = urlsplit(url)
+    return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", ""))
+
+
+async def _element_failure_diagnostics(page, elements) -> dict:
+    selectors = elements if isinstance(elements, list) else [elements]
+    details = await page.evaluate(
+        """selectors => {
+            const navigation = performance.getEntriesByType("navigation")[0];
+            return {
+                title: (document.title || "").slice(0, 160),
+                ready_state: document.readyState,
+                content_type: document.contentType,
+                navigation_response_status: navigation?.responseStatus ?? null,
+                document_html_length: document.documentElement?.outerHTML.length ?? 0,
+                user_agent: navigator.userAgent,
+                selector_matches: selectors.map(selector => {
+                    try {
+                        return {selector, count: document.querySelectorAll(selector).length};
+                    } catch (error) {
+                        return {selector, error: String(error).slice(0, 160)};
+                    }
+                })
+            };
+        }""",
+        selectors,
+    )
+    details["final_url"] = _redact_web_render_url(page.url)
+    details["frame_urls"] = [_redact_web_render_url(frame.url) for frame in page.frames[:8]]
+    details["frame_count"] = len(page.frames)
+    details["viewport"] = page.viewport_size
+    return details
+
+
+class DiagnosticWebRender(WebRender):
+    async def select_element_and_screenshot(
+        self,
+        elements,
+        page,
+        start_time,
+        count_time=True,
+        output_type="jpeg",
+        output_quality=90,
+        custom_watermark_info="",
+    ):
+        try:
+            return await super().select_element_and_screenshot(
+                elements,
+                page,
+                start_time,
+                count_time=count_time,
+                output_type=output_type,
+                output_quality=output_quality,
+                custom_watermark_info=custom_watermark_info,
+            )
+        except ElementNotFound:
+            try:
+                details = await _element_failure_diagnostics(page, elements)
+            except Exception as error:
+                Logger.warning(
+                    f"[WebRender] Failed to collect ElementNotFound diagnostics: "
+                    f"{type(error).__name__}: {str(error)[:200]}"
+                )
+            else:
+                Logger.error(f"[WebRender] ElementNotFound diagnostics: {details}")
+            raise
+
+
+web_render = DiagnosticWebRender(
     debug=False,
     remote_webrender_url=remote_web_render_url,
     remote_only=remote_only,
