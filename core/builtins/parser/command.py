@@ -4,13 +4,13 @@ import re
 import traceback
 from typing import TYPE_CHECKING
 
-from core.config.base import BaseConfig, CoreConfig
+from core.config import BaseConfig, CoreConfig
 from core.constants.exceptions import InvalidCommandFormatError
 from core.exports import exports
 from core.i18n import Locale
 from core.logger import Logger
 from core.types import Module
-from .args import parse_argv, Template, templates_to_str, ArgumentPattern, DescPattern
+from .args import parse_argv, Template, templates_to_str, ArgumentPattern, DescPattern, CommandToken
 
 if TYPE_CHECKING:
     from core.builtins.bot import Bot
@@ -22,20 +22,25 @@ _CN_QUOTE_PATTERN = re.compile(r"[“”]")
 _QUOTE_CHARS = ('"', "'")
 
 
-def _split_command(command: str) -> list[str]:
+def _split_command(command: str) -> list[CommandToken]:
     split_command = []
     index = 0
     length = len(command)
+    gap = ""
     while index < length:
         if command[index].isspace():
-            index += 1
+            gap_start = index
+            while index < length and command[index].isspace():
+                index += 1
+            gap += command[gap_start:index]
             continue
 
         quote = command[index]
         if quote in _QUOTE_CHARS:
             end = command.find(quote, index + 1)
             if end != -1 and (end + 1 == length or command[end + 1].isspace()):
-                split_command.append(command[index + 1 : end])
+                split_command.append(CommandToken(command[index + 1 : end], gap))
+                gap = ""
                 index = end + 1
                 continue
 
@@ -56,7 +61,8 @@ def _split_command(command: str) -> list[str]:
             token.append(command[index:end])
             index = end
 
-        split_command.append("".join(token))
+        split_command.append(CommandToken("".join(token), gap))
+        gap = ""
 
     return split_command
 
@@ -72,6 +78,7 @@ class CommandParser:
         msg: "Bot.MessageSession | None" = None,
         is_superuser: bool | None = None,
         is_admin: bool | None = None,
+        include_restricted: bool = False,
     ):
         """
         初始化命令解析器。
@@ -83,6 +90,8 @@ class CommandParser:
         :param is_superuser: 是否为超级用户（如为 None 则从会话自动检测）
         :param is_admin: 是否为场景管理员。为 None 时不过滤管理员命令，保持命令解析行为；
             传入布尔值则据其过滤 ``required_admin`` 命令，供帮助文档按权限展示
+        :param include_restricted: 是否保留当前会话无权使用的命令。执行命令时保留，由
+            ``COMMAND_BEFORE_EXECUTE`` 策略判定权限；帮助展示与可用性判断需要过滤
         """
         self.command_prefixes = command_prefixes
 
@@ -106,14 +115,23 @@ class CommandParser:
             (self.msg.session_info.sender_id in exports["Bot"].base_superuser_list) if self.msg else False
         )
 
+        if include_restricted:
+            show_required_superuser = True
+            show_required_base_superuser = True
+            show_required_admin = True
+        else:
+            show_required_superuser = is_superuser
+            show_required_base_superuser = is_base_superuser
+            show_required_admin = True if is_admin is None else (is_admin or is_superuser)
+
         for match in (
             args.command_list.set
             if not self.msg
             else args.command_list.get(
                 self.msg.session_info.target_from,
-                show_required_superuser=is_superuser,
-                show_required_base_superuser=is_base_superuser,
-                show_required_admin=True if is_admin is None else (is_admin or is_superuser),
+                show_required_superuser=show_required_superuser,
+                show_required_base_superuser=show_required_base_superuser,
+                show_required_admin=show_required_admin,
             )
         ):
             if match.command_template:
@@ -266,3 +284,42 @@ class CommandParser:
             if CoreConfig.debug:
                 traceback.print_exc()
             raise InvalidCommandFormatError
+
+
+def _parsed_command_meta(msg: "Bot.MessageSession", module: Module, command_first_word: str):
+    parser = CommandParser(
+        module,
+        msg=msg,
+        module_name=command_first_word,
+        command_prefixes=msg.session_info.prefixes,
+        include_restricted=True,
+    )
+    try:
+        parsed = parser.parse(msg.trigger_msg)
+    except InvalidCommandFormatError:
+        return None
+    if not parsed or not parsed[0]:
+        return None
+    return parsed[0]
+
+
+def command_allows_without_enable(msg: "Bot.MessageSession", module: Module, command_first_word: str) -> bool:
+    """判断当前消息命中的命令是否声明了免场景启用。
+
+    :param msg: 触发命令的消息会话，``trigger_msg`` 须已去掉前缀。
+    :param module: 命中的模块。
+    :param command_first_word: 解析后的命令首词（模块名）。
+    :return: 命中模板且该命令 ``available_without_enable`` 为真时返回 True。
+    """
+    return bool(getattr(_parsed_command_meta(msg, module, command_first_word), "available_without_enable", False))
+
+
+def command_allows_parallel(msg: "Bot.MessageSession", module: Module, command_first_word: str) -> bool:
+    """判断当前消息命中的命令是否声明了不参与执行锁。
+
+    :param msg: 触发命令的消息会话，``trigger_msg`` 须已去掉前缀。
+    :param module: 命中的模块。
+    :param command_first_word: 解析后的命令首词（模块名）。
+    :return: 命中模板且该命令 ``parallel`` 为真时返回 True。
+    """
+    return bool(getattr(_parsed_command_meta(msg, module, command_first_word), "parallel", False))

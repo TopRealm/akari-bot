@@ -8,14 +8,16 @@ from typing import TYPE_CHECKING
 from core.builtins.message.chain import MessageChain
 from core.builtins.message.internal import I18NContext
 from core.builtins.message.internal import ActionText
+from core.builtins.parser.command import command_allows_without_enable
 from core.builtins.parser.hooks import HookPoint
 from core.builtins.session.lock import ExecutionLockList
 from core.component import module
-from core.config.base import CoreConfig
+from core.config.core import CoreConfig
 from core.database.models import SenderUnionInfo
 from core.loader import ModulesManager
 from core.logger import Logger
 from core.utils.container import ExpiringTempDict
+from core.utils.cooldown import get_command_cooldown
 
 if TYPE_CHECKING:
     from core.builtins.bot import Bot
@@ -57,24 +59,32 @@ async def _inbound_gate(ctx: "Bot.ParserHookContext"):
     return None
 
 
-async def _check_target_cooldown(msg, ctx: "Bot.ParserHookContext"):
-    cooldown_time = int(msg.session_info.target_union_info.target_data.get("cooldown_time", 0))
+async def _check_target_cooldown(msg, ctx: "Bot.ParserHookContext", command: str | None = None):
+    command_cooldown = get_command_cooldown(msg, command) if command else None
+    if command_cooldown is not None:
+        # 命令单独设置的冷却独立计时，既不占用也不受场景全局冷却窗口影响。
+        cooldown_time = command_cooldown
+        record_key = f"{_sender_scope_key(msg)}:{command}"
+        message_key = "message.cooldown"
+    else:
+        cooldown_time = int(msg.session_info.target_union_info.target_data.get("cooldown_time", 0))
+        record_key = _sender_scope_key(msg)
+        message_key = "message.cooldown.manual"
     if not cooldown_time or await msg.check_permission():
         return None
 
     target_record = target_cooldown_counter[msg.session_info.channel_key]
-    sender_key = _sender_scope_key(msg)
-    sender_record = target_record.get(sender_key)
+    sender_record = target_record.get(record_key)
     if not sender_record:
         sender_record = ExpiringTempDict(data={"notified": False}, exp=cooldown_time, root=False)
-        target_record[sender_key] = sender_record
+        target_record[record_key] = sender_record
         return None
 
     if not sender_record.is_expired():
         if not sender_record.get("notified", False):
             sender_record["notified"] = True
-            elapsed = cooldown_time - (time.time() - sender_record.ts)
-            return ctx.Stop(message=I18NContext("message.cooldown.manual", time=int(elapsed)))
+            remaining = cooldown_time - (time.time() - sender_record.ts)
+            return ctx.Stop(message=I18NContext(message_key, time=int(remaining)))
         return ctx.Stop()
 
     sender_record.refresh()
@@ -85,7 +95,9 @@ async def _check_target_cooldown(msg, ctx: "Bot.ParserHookContext"):
 
 @policies.hook(point=HookPoint.COMMAND_PREPARE, priority=5, name="cooldown", server_scope=True, timeout=0)
 async def _command_cooldown(ctx: "Bot.ParserHookContext"):
-    return await _check_target_cooldown(ctx.msg, ctx)
+    module = ctx.data.get("module")
+    command = module.module_name if module is not None else None
+    return await _check_target_cooldown(ctx.msg, ctx, command)
 
 
 @policies.hook(point=HookPoint.REGEX_PREPARE, priority=15, name="cooldown", server_scope=True, timeout=0)
@@ -163,6 +175,7 @@ async def _module_route(ctx: "Bot.ParserHookContext"):
         not module.base
         and module_name not in (msg.session_info.enabled_modules or [])
         and msg.session_info.require_enable_modules
+        and not command_allows_without_enable(msg, module, module_name)
     ):
         if not await msg.check_permission():
             return ctx.Stop(message=I18NContext("parser.module.disabled", module=module_name))

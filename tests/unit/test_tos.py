@@ -6,9 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from core.builtins.session.info import SessionInfo
+from core.config.core import CoreConfig
 from core.constants.exceptions import SendMessageFailed, SessionFinished, WaitCancelException
 from core.database.models import SenderUnionInfo
-from core.tester import Tester, func_case
+from core.tester import Tester, func_case, mock_config
 from core.tester.timing import TIME_SCALE
 from core.tester.mock.factory import TestDataFactory
 from core.tester.mock.session import MockMessageSession
@@ -54,12 +55,9 @@ async def _test_abuse_warn_target_sends_message():
     msg.session_info.sender_union_info.warns = 0
     msg.session_info.sender_union_info.trusted = False
 
-    class MockConfig:
-        issue_url = "https://github.com/test/issues"
-
     with (
+        mock_config(CoreConfig, issue_url="https://github.com/test/issues"),
         patch.object(MockMessageSession, "check_super_user", lambda self: False),
-        patch("modules.core.hooks.tos.CoreConfig", MockConfig),
         patch("modules.core.hooks.tos.tos_report", new_callable=AsyncMock),
         patch("modules.core.hooks.tos._warning_counts", return_value=1),
     ):
@@ -95,14 +93,17 @@ async def _test_tos_report_delegates_to_send_report():
 
 async def _test_tos_report_email_takes_priority():
     from core.builtins.bot import Bot
-    from core.config.base import SMTPConfig
+    from core.config.smtp import SMTPConfig
     from modules.core.hooks.tos import tos_report
 
     direct_sender = AsyncMock()
     with (
-        patch.object(SMTPConfig, "enable_email_report", True),
-        patch.object(SMTPConfig, "smtp_host", "smtp.example.com"),
-        patch.object(SMTPConfig, "smtp_recipients", ["ops@example.com"]),
+        mock_config(
+            SMTPConfig,
+            enable_email_report=True,
+            smtp_host="smtp.example.com",
+            smtp_recipients=["ops@example.com"],
+        ),
         patch("core.smtp.send_email") as send_email,
         patch.object(Bot, "send_direct_message", direct_sender),
         patch("modules.core.hooks.tos._report_targets", return_value=["TEST|Group|report"]),
@@ -161,7 +162,8 @@ async def _test_temp_ban_shared_by_sender_union():
     entry["count"] = 0
     temp_ban_counter[first.session_info.sender_union_id] = entry
     try:
-        result = await _temp_ban_check(second)
+        with patch("modules.core.hooks.tos._enable_tos", return_value=True):
+            result = await _temp_ban_check(second)
         return isinstance(result, Stop)
     finally:
         temp_ban_counter.clear()
@@ -175,10 +177,11 @@ async def _test_rate_bucket_shared_by_sender_union():
     _buckets_same.clear()
     _buckets_all.clear()
     try:
-        for index in range(10):
-            result = await _msg_counter(first if index % 2 == 0 else second, "same-command")
-            assert result is None
-        result = await _msg_counter(second, "same-command")
+        with patch("modules.core.hooks.tos._enable_tos", return_value=True):
+            for index in range(10):
+                result = await _msg_counter(first if index % 2 == 0 else second, "same-command")
+                assert result is None
+            result = await _msg_counter(second, "same-command")
         return isinstance(result, Stop)
     finally:
         _buckets_same.clear()

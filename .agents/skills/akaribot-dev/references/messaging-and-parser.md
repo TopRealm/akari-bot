@@ -13,8 +13,6 @@
 - [TOS 与错字纠正](#125-tos-限流)
 - [自定义异常](#128-自定义异常)
 
-这是当前最大的一份参考文件。只修改 loader、配置、数据库或队列时不要读取它；对应内容在 `infrastructure.md`。只修改模块声明和业务命令时先读 `module-development.md`，仅在涉及消息、会话或 parser API 时再加载本文件。
-
 ---
 
 ### 5.1 Bot 类 (`core/builtins/bot/__init__.py`)
@@ -70,7 +68,7 @@ class Bot:
         # 触发模块钩子
 ```
 
-**导出机制**：`Bot` 通过 `core/exports.py` 的 `add_export(Bot)` 注册到全局 `exports` 对象，其他模块通过 `from core.exports import exports; Bot = exports["Bot"]` 访问，避免循环导入。需要修改注册、加载时机或导出机制时，同时读取主技能直接链接的 `infrastructure.md`。
+**导出机制**：`Bot` 通过 `core/exports.py` 的 `add_export(Bot)` 注册到全局 `exports` 对象，其他模块通过 `from core.exports import exports; Bot = exports["Bot"]` 访问，避免循环导入。
 
 ### 5.2 消息系统 (`core/builtins/message/`)
 
@@ -224,7 +222,7 @@ Button = button = ButtonElement.assign
 ButtonFrame = button_frame = ButtonFrameElement.assign
 ```
 
-> **重要**：`Plain` 等名字绑定的是 `XxxElement.assign` 这个 classmethod，**不是类**。所以 `isinstance(x, Plain)` 会直接报错，类型判断必须用 `elements.py` 里的真实类（`PlainElement` 等）。`assign` 会做参数归一化（例如 `I18NContext("key", a=1)` 把 `a=1` 收进 `kwargs` 字段），因此构造消息元素一律走别名，不要直接调类构造器。
+> `Plain` 等别名绑定的是 `XxxElement.assign` 工厂方法（做参数归一化），不是类本身；类型判断需使用 `elements.py` 中的真实类（如 `PlainElement`），构造元素使用别名。
 
 #### 消息链类型优先级
 
@@ -276,7 +274,8 @@ class SessionInfo:
     banned_users: list | None = None
     custom_admins: list | None = None
     locale: Locale | None = None      # 注意是 Locale 对象，不是 str
-    timezone_offset: timedelta | None = None
+    timezone_offset: timedelta | None = None           # 场景业务时区；未设置时回退核心默认
+    display_timezone_offset: timedelta | None = None   # 用户显示时区；未设置时跟随场景
     bot_name / bot_id: str | None = None
     muted: bool | None = None
     enabled_modules: list | None = None
@@ -344,7 +343,7 @@ class MessageSession:
 
     # 消息转换 / 格式化
     def as_display(self, text_only=False) -> str
-    def format_time(self, ...) -> str           # 按会话时区/语言格式化时间
+    def format_time(self, ...) -> str           # 按用户显示时区/语言格式化，不参与业务判定
     def format_num(self, number, precision=0) -> str  # 按语言习惯格式化数字
 
     # 平台操作（通过 JobQueue 回到 bot 进程）
@@ -458,7 +457,7 @@ class Features:
     # 构造一份 Features 实例；需要基于既有实例微调时使用 attrs.evolve()
 ```
 
-平台必须用关键字参数构造 `Features` **实例**，不要通过子类覆盖默认值，也不要把 `Features` 类本身赋给 ContextManager。
+平台在 `bots/<platform>/features.py` 中用关键字参数构造 `Features(...)` 实例并赋给 `ContextManager.features`，以便 `attrs.asdict()` 序列化。
 
 ### 5.4 命令解析器 (`core/builtins/parser/`)
 
@@ -490,16 +489,18 @@ async def parser(msg: MessageSession):
     # 0. 刷新会话信息，并分发 SESSION_READY 入站策略
     await msg.session_info.refresh_info()
 
-    # 1. 分发 SESSION_BEFORE_WAIT 后检查任务队列
-    await SessionTaskManager.check(msg)
-
-    # 2. 取该平台/客户端可用的模块，把消息转成可读文本
+    # 1. 取该平台/客户端可用的模块，供命令形态判定使用
     modules = ModulesManager.return_modules_list(target_from, client_name)
+
+    # 2. 分发 SESSION_BEFORE_WAIT 后检查任务队列。命令消息不完成并行等待，留给后续路由正常执行
+    await SessionTaskManager.check(msg, allow_wait_fallthrough=True, is_command_message=...)
+
+    # 3. 把消息转成可读文本
     msg.trigger_msg = normalize_space(msg.as_display())
     await dispatch_parser_hook(HookPoint.MESSAGE_NORMALIZED, msg)
     if not msg.trigger_msg: return
 
-    # 3. 命令前缀匹配
+    # 4. 命令前缀匹配
     if in_prefix_list or disable_prefix:
         # 命令解析 → CHANNEL_CLAIM → 模块匹配 → 执行
         command_first_word = await _process_command(msg, modules, ...)
@@ -525,26 +526,26 @@ parser 主干只保留解析与派发，**策略行为一律挂在 `HookPoint` �
 | `routing.py` | `CHANNEL_CLAIM` 频道去重 |
 | `errors.py` / `telemetry.py` / `retired.py` | 错误上报、统计、退役客户端迁移 |
 
-订阅方通过返回 `results.py` 里的结果类型决定 parser 后续走向：`Continue`（放行）、`RewriteTrigger`（改写触发文本）、`Stop`（按 `StopScope` 中止）、`Handled`（已自行处理，不再走默认提示）、`RecoveryProposal`（提出纠正建议）。**改解析期行为前先判断它归属主干还是某个订阅**——直接在 `message.py` 里加分支往往是改错了地方。
+订阅方通过返回 `results.py` 里的结果类型决定 parser 后续走向：`Continue`（放行）、`RewriteTrigger`（改写触发文本）、`Stop`（按 `StopScope` 中止）、`Handled`（已自行处理，不再走默认提示）、`RecoveryProposal`（提出纠正建议）。修改解析期行为前先确认该逻辑属于 parser 主干还是对应的 hook 订阅。
 
-`_try_command_recovery()` 拿到 `RecoveryProposal` 后会 `wait_confirm` 问用户，确认期间模块可能被热重载或停用，因此会用 `use_cache=False` 重取模块表并经 `_validate_recovery_target()` 复核后才执行。
+`_try_command_recovery()` 拿到 `RecoveryProposal` 后会 `wait_confirm` 询问用户，确认期间模块可能被热重载或停用，因此会用 `use_cache=False` 重取模块表并经 `_validate_recovery_target()` 复核后才执行。
 
 #### 消息通道 (message channel)
 
-一个现实中的群里可能同时蹲着好几个小可（比如 OneBot 与 QQ 官方 bot 各一个），它们各自收到同一条消息。
-`TargetUnionBind.channel_id` 用来表达这件事：**同一个场景组内 `channel_id` 相同的场景 = 现实中的同一个场景**。
+当同一实际群聊中同时接入多个机器人实例（如 OneBot 与 QQ 官方 bot）时，`TargetUnionBind.channel_id` 用于标识同一物理场景：**同一场景组内 `channel_id` 相同的场景代表同一个现实群聊**。
 
-- 编号在组内从 1 开始逐个递增（`TargetUnionBind.next_channel_id()`），**默认各占一号，也就是默认谁也不跟谁去重**。
-  取用当前会话的通道号直接读 `session_info.target_channel_id`，不要去翻模型内部。
+- 编号在组内从 1 开始递增（`TargetUnionBind.next_channel_id()`），默认各占独立通道（互不去重）。当前会话的通道号通过 `session_info.target_channel_id` 读取。
+- 同通道内主动推送的先后由 `TargetUnionBind.push_priority` 决定（数值越大越优先，同分按 `bound_at`、`target_id` 升序），`group_sessions_by_channel()` 按 `list_push_order()` 的次序排列组内会话，从而决定队首与 `next_hops` 的回退顺序。优先级按 `target_id` 存储，仅影响主动推送，不参与入站命令去重。
 - 用户侧由 `~bind channel` 一组命令管理，`~bind channel auto` 会让两个小可用一对口令互认，
-  自动合并场景组并统一通道号。
+  自动合并场景组并统一通道号；`~bind channel priority set <priority>`（0-100）与
+  `~bind channel priority reset` 调整本场景的推送优先级。
 - **命令去重**：`modules/core/hooks/routing.py` 订阅 `CHANNEL_CLAIM`，以模块 runtime 状态做抢占式认领。
   跨平台的消息 ID 无法互通，判定“同一条消息”靠“纯文本 hash 一致 + 收到时间相差不超过
   `CHANNEL_DEDUP_WINDOW`（10 秒）”。查表与写入之间不能有 `await`，靠单线程事件循环保证原子性。
 - **推送去重**：见下面的“主动推送流程”。
 - 另有 `target_data["bots_id"]` 记录彼此的机器人账号，用于屏蔽对方发的消息——那是另一件事，别和去重混为一谈。
 
-> ⚠️ 测试环境**不走这个 `parser()`**，走的是 `core/tester/mock/parser.py` 的简化版。诊断测试与生产差异时，同时读取主技能直接链接的 `testing.md`。
+> ⚠️ 测试环境同样走这个 `parser()`，差异只在会话设置（`core/tester/mock/environment.py` 与 `run_test_case()` 预置的场景状态）。诊断测试与生产差异时，同时读取主技能直接链接的 `testing.md`。
 
 
 ---
@@ -587,21 +588,22 @@ ctx_manager.release_context(session_info)
 ### 12.4 执行锁（防并发）
 
 ```python
-# 自动管理，同一用户的命令串行执行。锁的粒度是 sender_id（不是 target_id）
+# 自动管理，同一用户的命令串行执行；锁的粒度以 sender_id 为准
 class ExecutionLockList:
-    _list = set()  # 存储正在执行的 sender_id
+    _list = {}  # token -> 该 lease 覆盖的身份键
 
-    @staticmethod
-    def add(msg)            # 加锁
-    @staticmethod
-    def remove(msg)         # 解锁
-    @staticmethod
-    def check(msg) -> bool  # 检查是否锁定
-    @staticmethod
-    def get() -> set        # 取全部锁定用户（调试用）
+    async def acquire(msg, *, wait=False) -> bool  # 取得 lease；wait 为真时等待冲突 lease 释放
+    def remove(msg) -> bool                        # 只释放自己持有的 lease
+    def release(msg) -> bool                       # 等待前释放本次执行的 lease
+    async def is_locked(msg) -> bool               # 按数据库最新绑定集检查冲突
+    def check(msg) -> bool                         # 无 I/O 的兼容检查
+    def get() -> set                               # 取全部锁定身份键（调试用）
+    def count(*, exclude=None) -> int              # 活跃 lease 数
 ```
 
 也可通过 `Bot.ExecutionLockList` 访问。锁是**进程内内存**，server 进程崩溃重启后自动清空。
+
+命令声明 `parallel=True` 时不参与执行锁。长时间运行的后台命令既不阻塞同一用户的其他命令，也不会被其他正在执行的命令阻塞。但并发保护与活跃命令统计（`ExecutionLockList.count()`）不再将其覆盖。
 
 ### 12.5 TOS 限流
 
@@ -612,7 +614,11 @@ class ExecutionLockList:
 
 任一桶耗尽即抛 `AbuseWarning`。后续处理同在该文件：累计警告数达到 `tos_warning_counts`（默认 5）后临时封禁 `tos_temp_ban_time` 秒（默认 300），并上报管理员。整套机制由 `enable_tos` 配置开关控制，超级用户豁免。
 
-另有一套独立的**群组手动冷却**（`cooldown_time`，存在 `TargetUnionInfo.target_data` 里），管理员豁免。
+另有一套独立的**场景冷却**，由场景管理员用 `setup cooldown` 配置，管理员豁免：
+- `target_data["cooldown_time"]`：场景全局冷却（秒），对没有单独设置冷却的命令生效，同一用户在同一场景内共享一个窗口。
+- `target_data["command_cooldowns"]`：按命令单独设置的冷却（模块规范名 → 秒），`setup cooldown <second> -m <module>` 写入；存在即覆盖全局，单独计时。`setup cooldown reset [-m <module>]` 清除设置，`setup cooldown off [-m <module>]` 关闭冷却。
+
+两条路径都在 `modules/core/hooks/policies.py` 的 `COMMAND_PREPARE` hook 里判定；模块内自带的冷却应改用 `CoolDown.for_command()` 读取同一份场景配置，避免与命令级设置脱节。
 
 ### 12.6 错字纠正
 

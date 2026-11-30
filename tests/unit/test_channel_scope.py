@@ -94,6 +94,24 @@ async def _test_play_state_running_lifecycle():
     return replacement_survived
 
 
+async def _test_play_state_disable_cancels_pending_wait():
+    msg = await _session("CHWAIT|Group|x", "CHWAIT")
+    flag = asyncio.Event()
+    SessionTaskManager._task_list.clear()
+    game = PlayState("managed_wait", msg)
+    try:
+        game.enable()
+        SessionTaskManager.add_task(msg, flag, task_type="wait_next", timeout=60, allow_fallthrough=True)
+        PlayState("managed_wait", msg).disable()
+        await asyncio.wait_for(flag.wait(), timeout=1)
+        return not game.check() and not SessionTaskManager.get()
+    except TimeoutError:
+        return False
+    finally:
+        game.disable()
+        SessionTaskManager._task_list.clear()
+
+
 async def _test_petal_quota_shared_across_platforms():
     union = await SenderUnionInfo.resolve_union("PETALA|1")
     await union.bind_id("PETALB|2")
@@ -165,16 +183,80 @@ async def _test_parser_cooldown_shared_within_channel_and_user_union():
             runtime.state.get("target_cooldown_counter", {}).clear()
 
 
+async def _test_parser_command_cooldown_overrides_global():
+    from core.loader import ModulesManager
+    from core.module_runtime import ModuleRuntimeManager
+    from core.tester.mock.session import MockMessageSession
+    from core.utils.cooldown import COMMAND_COOLDOWNS_KEY
+
+    target = await TargetUnionInfo.resolve_union("CDCMDA|Group|1")
+    await target.edit_target_data("cooldown_time", 60)
+    await target.edit_target_data(COMMAND_COOLDOWNS_KEY, {"help": 5})
+    module = ModulesManager.modules.get("help")
+    if module is None:
+        return False
+
+    msg = MockMessageSession("~help")
+    msg.session_info = await SessionInfo.assign(
+        target_id="CDCMDA|Group|1",
+        target_from="CDCMDA|Group",
+        client_name="CDCMDA",
+        sender_id="CDCMDA|1",
+        sender_from="CDCMDA",
+    )
+
+    async def deny_permission():
+        return False
+
+    msg.check_permission = deny_permission
+
+    runtime = ModuleRuntimeManager._current.get("parser_policies")
+
+    def clear_records():
+        if runtime is not None:
+            runtime.state.get("target_cooldown_counter", {}).clear()
+
+    async def dispatch(data):
+        return await dispatch_parser_hook(HookPoint.COMMAND_PREPARE, msg, data=data)
+
+    clear_records()
+    try:
+        first = await dispatch({"module": module})
+        second = await dispatch({"module": module})
+        # 命令单独设置不占用全局冷却窗口：随后走全局桶的首条命令仍应放行
+        global_first = await dispatch({})
+        global_second = await dispatch({})
+        if isinstance(first.result, Stop) or not isinstance(second.result, Stop):
+            return False
+        if isinstance(global_first.result, Stop) or not isinstance(global_second.result, Stop):
+            return False
+
+        # 0 表示关闭该命令的冷却；直接改会话里的场景对象，hook 读的是这一份
+        await msg.session_info.target_union_info.edit_target_data(COMMAND_COOLDOWNS_KEY, {"help": 0})
+        zero_first = await dispatch({"module": module})
+        zero_second = await dispatch({"module": module})
+        return not isinstance(zero_first.result, Stop) and not isinstance(zero_second.result, Stop)
+    finally:
+        clear_records()
+        await target.edit_target_data("cooldown_time", None)
+        await target.edit_target_data(COMMAND_COOLDOWNS_KEY, None)
+
+
 @func_case
 async def test_channel_scope(tester: Tester):
     """core: union 与消息通道的作用域测试"""
     await tester.test(_test_states_isolated_across_channels, "跨通道内存态隔离测试")
     await tester.test(_test_states_shared_within_channel, "同通道内存态共享测试")
     await tester.test(_test_play_state_running_lifecycle, "游戏状态异常清理与新局隔离测试")
+    await tester.test(_test_play_state_disable_cancels_pending_wait, "停局取消进行中等待测试")
     await tester.test(_test_petal_quota_shared_across_platforms, "花瓣额度按 union 共享测试")
     await tester.test(
         _test_parser_cooldown_shared_within_channel_and_user_union,
         "Parser 冷却按通道和用户 Union 共享测试",
+    )
+    await tester.test(
+        _test_parser_command_cooldown_overrides_global,
+        "Parser 命令单独冷却与全局冷却互不影响测试",
     )
 
     return tester

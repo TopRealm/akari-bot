@@ -8,40 +8,45 @@
 - [测试规范](#94-测试规范)
 - [运行测试](#95-运行测试)
 
-本文件只说明测试框架和运行方式。修改测试时，还要读取被测功能所属的 reference；不要从测试 mock 反推生产 API。
-
 ---
 
 ## 9. 测试指南
 
 ### 9.1 测试框架
 
-AkariBot 使用内置测试框架，实现在 `core/tester/`，入口是仓库根的 `tester.py`。
-
-仓库根另有 `conftest.py`，配合 `core/tester/pytest_plugin.py` 把 `@func_case` 入口接到 pytest 上（dev 依赖含 `pytest` / `pytest-asyncio`，`pyproject.toml` 里有 `[tool.pytest.ini_options]`）。但**这只是适配层，兼容性差**，不要依赖它：日常跑单测一律优先用 `tests/run_one.py`（见 §9.5），遇到行为差异以 `tester.py` 为准。
-
-> **不要在本地跑全量测试。** 项目单测数量很大，全量跑耗时且会拖慢迭代——那是 CI 的职责。本地只跑与改动相关的文件或入口。
-
-测试文件放在 `tests/` 下，`tester.py` 用 `tests/**/*.py` 递归收集：
+单元测试在 `tests/unit/`，由 pytest 运行；集成测试在 `tests/integration/`，由仓库根的 `tester.py` 运行。两者共用 `core/tester/` 下的测试设施（mock、断言器、JUnit 输出）。全量测试由 CI 执行。
 
 ```
 tests/
-├── unit/           # 纯函数单元测试
-├── integration/    # 走完整命令链路的集成测试
+├── unit/           # pytest 单元测试（纯函数）
+├── integration/    # @func_case 集成测试（走完整命令链路）
 ├── fixtures/       # HTTP 响应等录制的 fixture
 ├── helpers/        # RPC worker 等测试辅助进程
-├── run_one.py      # 跑单个测试文件 / 入口
+├── run_one.py      # 跑单个集成入口
 └── capture_http_fixtures.py   # 录制 HTTP fixture 的工具脚本
 ```
 
-有两种写法。
-
-**写法一：`@func_case` + `Tester`**（`tests/` 下的主流写法）
-
-一个被 `@func_case` 标记的 async 函数就是一个测试用例，接收 `tester: Tester`。现有用例通常在末尾 `return tester`；框架也会从传入的 tester 收集结果，因此省略返回仍可运行，但新用例保持该惯例更清晰：
+**两侧的用例写法相同**：用 `@func_case` 标记入口，入口接收 `tester: Tester`，入口内用 `tester.test` 跑纯函数子测试、用 `tester.integrate` 跑命令。差别只在运行器：`tests/unit/` 由 pytest 运行，`tests/integration/` 由 `tester.py` 运行。
 
 ```python
-from core.tester import func_case, Tester, Contains, Empty
+from core.tester import func_case, Tester, Contains
+
+
+def _test_iter_splits_surrounding_text():
+    return len(list(iter_at_code("hi <AT:QQ|123> bye"))) == 3
+
+
+@func_case
+async def test_atcode(tester: Tester):
+    """AT 码解析与渲染测试"""
+    await tester.test(_test_iter_splits_surrounding_text, "AT 码与文本交替切分")
+    return tester
+```
+
+pytest 下每个 `@func_case` 入口是一个测试节点，`tester.test` 内部以 pytest 断言失败结束（`AssertionError` 带上说明或原始异常），因此入口内首个失败即中止；`tester.py` 下则记录每条子测试结果并在入口结束后统一汇报，失败不中断后续子测试。
+
+```python
+from core.tester import func_case, Tester, Contains
 
 
 @func_case
@@ -51,7 +56,7 @@ async def test_version(tester: Tester):
     return tester
 ```
 
-`Tester` 只有两个下断言的方法：
+`Tester` 提供两个断言方法：
 
 ```python
 async def integrate(self, input_, expected=None, note=None, timeout=None)
@@ -59,12 +64,10 @@ async def integrate(self, input_, expected=None, note=None, timeout=None)
 # expected 传 Expectation；为 None 时框架转为人工复核
 
 async def test(self, func, note=None)
-# 纯函数测试：func 返回真值即通过，支持同步/异步
+# 集成入口内的纯函数子测试：func 返回真值即通过，支持同步/异步
 ```
 
-> 注意：**没有 `tester.expect()`**。
-
-**写法二：`@case` 装饰器**（把用例直接挂在命令定义上）
+临时验证一条命令时不必另写入口：用 `@case` 把案例直接挂在命令定义上，`tester.py` 会一并收集执行。
 
 ```python
 from core.tester import case, Match
@@ -75,6 +78,8 @@ from core.tester import case, Match
 async def _(msg: Bot.MessageSession, word: str):
     await msg.finish(f"{word} is {msg.parsed_msg['<word>']}")
 ```
+
+`@case` 的参数与 `tester.integrate` 一致（输入、期望、说明、超时）；被装饰的函数仍是生产代码，案例只在测试运行期生效。
 
 ### 9.2 断言类型
 
@@ -108,50 +113,72 @@ async def _(msg: Bot.MessageSession, word: str):
 
 ### 9.3 测试环境的真实行为
 
-**测试走的不是生产 `parser()`**，而是 `core/tester/mock/parser.py` 里的简化版。两个关键差异：
+两个 runner 共用同一套环境铺设：配置从 `assets/config_store/zh_cn` 复制到临时目录（`AKARI_CONFIG_PATH`）并叠加测试覆盖项，不读取仓库的 `config/`；union 合并日志写入临时目录（`AKARI_UNION_MERGE_LOGS_PATH`）并在结束时清理（已显式设置该环境变量时保留）。根 `conftest.py`、`tester.py` 与 `tests/run_one.py` 在导入 `core.*` 前通过 `tester.py` 的 `prepare_test_environment()` 完成铺设。
 
-1. 它用不带平台过滤参数的 `ModulesManager.return_modules_list()`，且**不检查模块是否已启用** —— 所以集成测试里**不需要**先 `~module enable <模块>`，直接发命令就能命中。
-2. `run_test_case()` 会把测试发送者建成 **superuser**，mock 权限检查也大多直接通过 —— 所以许多权限受限的命令在测试里仍能跑通。
+pytest 侧由 `core/tester/pytest_plugin.py` 在会话开始时建库、加载模块、语言包与录制的 HTTP 响应；全程只有一个事件循环。每个测试项开始前重建内存数据库并调用 `ModulesManager.refresh()`（模块注册表与 hook 订阅是进程级状态），结束时取消它遗留的后台任务。单个测试默认超时 `120 × min(TIME_SCALE, 5)` 秒，可用 `@pytest.mark.akari_timeout(秒)` 或环境变量 `AKARI_TEST_TIMEOUT` 覆盖，超时会取消该测试并判为失败；需要测试中途重建数据库时请求 `fresh_db` fixture。
 
-反过来说：**测试通过不代表该命令在真实平台上可达**。模块级、命令级和正则级的平台过滤行为并不一致，模块开关与真实平台权限也没有被完整覆盖；改动涉及 `available_for` / `exclude_from` / 启用状态 / 权限时要另行确认。
+集成测试直接调用生产 `core/builtins/parser/message.py` 的 `parser()`，会话由 `core/tester/mock/session.py` 的 `MockMessageSession` 提供。`run_test_case()` 在消息进入 parser 前把环境落成真实状态：测试发送者写入 superuser 标记，场景内一次性启用全部模块，测试配置关闭 ToS（连续命令不会触发限流），因此 `~coin` 等命令无需先 `~module enable`。
 
-其他环境替身在 `core/tester/mock/` 下：`database`（内存库）、`loader`（模块加载）、`random`（固定随机种子）、`fixtures`（HTTP 响应回放）。需要覆盖 Config 时用 `unittest.mock.patch`。
+需要验证平台、启用状态或权限判定时，给 `tester.integrate` / `@case` 传下列参数（不传即默认行为）：
 
-测试引导还会把会落盘的内容移出仓库：整份配置来自临时目录（`AKARI_CONFIG_PATH`），union 合并日志写进临时目录（`AKARI_UNION_MERGE_LOGS_PATH`）并在收尾时删除。用例会真实走到合并流程，不隔离的话每次测试运行都会在 `data/union_merge_logs/` 里留下大量合成的快照。需要留存这些日志时自行设置 `AKARI_UNION_MERGE_LOGS_PATH` 指向保留目录即可，已显式设置的值优先。
+| 参数 | 作用 |
+| --- | --- |
+| `platform="QQ\|Group"` | 会话改用该场景前缀（`client_name` 取首段），按 `available_for` / `exclude_from` 过滤模块 |
+| `require_enable=True` | 不再预置全部模块，按场景真实启用状态判定，未启用时走生产的开启确认流程 |
+| `superuser=False` | 发送者不写入 superuser 标记，受限命令按生产提示拒绝 |
+| `admin=False` | 场景管理员判定改为假，`required_admin` 命令被拒绝 |
+
+```python
+await tester.integrate(["~coin", "是"], ContainsAll("未开启", "硬币"), require_enable=True)
+await tester.integrate("~wiki-audit query ...", Contains("你没有使用该命令的权限"), superuser=False)
+```
+
+每条 `integrate` 之间会清掉 parser 的重复匹配指纹缓存，连续投递同形正则消息不会触发生产的循环保护。用例本身仍应断言对外可观察行为，不要依赖这些环境细节。
+
+其他环境替身位于 `core/tester/mock/`：`database`（内存库）、`loader`（模块加载）、`random`（固定随机种子）、`fixtures`（HTTP 响应回放）、`config`（配置项覆盖）。
+
+需要让某个配置项取非默认值时用 `mock_config`，它在进程内以叠加来源的方式替换配置读取（底层是 `core.builtins.config.interface.use_source()`），退出上下文即恢复原值：
+
+```python
+from core.config.core import CoreConfig
+from core.tester import mock_config
+
+with mock_config(CoreConfig, use_emote=True, enable_petal=False):
+    ...
+```
+
+也可以写成 `with tester.mock_config(...)`。字段名须是该模板类已声明的配置项，支持嵌套使用。
 
 ### 9.4 测试规范
 
-- 避免使用 `AnyOutput()`，尽量用 `Contains()` 校验关键内容
-- **断言对外行为，不绑定实现细节**：不要断言私有属性、内部调用次数与顺序、日志条数，或配置注释与提示文案的完整措辞。这些内容在重构或措辞调整时会产生误报；需要校验存在性时用包含、正则或子集比较。
-- 比较结构化返回值时优先声明必需字段（子集断言），使新增字段不会让既有用例失败；确需完全相等时，应确认该结构本身是对外契约。
-- 发现疑似 Bug 时提醒用户检查，不自行修复
-- 涉及网络的模块先用 `tests/capture_http_fixtures.py` 录 fixture，再让测试离线回放
+- 单元测试用 `assert` 断言可观察的返回值；集成测试优先使用 `Contains()` 等具体断言校验关键输出，少用宽泛的 `AnyOutput()`。
+- 断言对外可观察行为，不绑定私有属性、内部调用次数或提示文案的完整措辞；结构化返回值优先做必需字段的子集断言。
+- 涉及外部网络的模块使用 `tests/capture_http_fixtures.py` 录制 fixture，在测试中离线回放。
 
 ### 9.5 运行测试
 
-**跑单个测试（日常默认做法）**：`tester.py` 没有筛选参数，使用仓库内的 `tests/run_one.py`。第二个参数是入口函数名；省略时运行该文件中所有以 `test_` 开头的入口。脚本会补项目根到 `sys.path`，并在收尾时用 `os._exit` 强制退出，避免框架遗留的后台任务导致进程挂起。
+**单元测试**（pytest）：
 
 ```bash
-CI=1 PYTHONIOENCODING=UTF-8 uv run --no-sync python tests/run_one.py tests/unit/test_action_text.py test_action_text_kecode
-CI=1 PYTHONIOENCODING=UTF-8 uv run --no-sync python tests/run_one.py tests/unit/test_message.py
+uv run pytest tests/unit                       # 全部
+uv run pytest tests/unit/test_message.py -q     # 单个文件
+uv run pytest tests/unit -k markdown            # 按名字筛选
 ```
 
-`tests/run_one.py` 强制使用 CI 模式，不适合需要 `expected=None` 人工复核的用例。
+CI 下设 `AKARI_TEST_TIME_SCALE=10` 放宽超时；Windows 或 Git Bash 下若输出乱码，在命令前显式设置 `PYTHONIOENCODING=UTF-8`。
 
-**全量入口（CI 用，不要在本地跑）**：
+**集成测试**（`tester.py`）：`AKARI_TEST_FILTER` 可按路径子串筛选单个文件；`tests/run_one.py` 可跑单个入口（第二个参数是入口函数名，省略时跑该文件中所有以 `test_` 开头的入口，脚本会补充 `sys.path` 并在结束时调用 `os._exit`）。
 
 ```bash
-CI=1 uv run python tester.py              # 跑全部测试
+CI=1 AKARI_TEST_FILTER=test_wiki_diff uv run python tester.py
+CI=1 PYTHONIOENCODING=UTF-8 uv run --no-sync python tests/run_one.py tests/integration/test_features_command.py
+CI=1 uv run python tester.py              # 跑全部集成测试并输出 junit.xml
 COVERAGE=1 CI=1 uv run python tester.py   # 附带覆盖率报告（htmlcov/index.html）
 ```
 
-**自动化运行必须设置 `CI=1`**：非 CI 模式下，没有 `expected` 的用例和等待交互输入耗尽的用例可能调用 `input()`，在非交互终端里直接卡死。CI 模式会跳过需要人工复核的项目，交互输入不足则失败而不是等待。`MAX_CONCURRENT`（`tester.py`，值为 `1`）限制 `@case` 用例的并发；`@func_case` 始终按顺序执行。完整测试还会生成 `junit.xml`。
+非交互运行集成测试需设 `CI=1`：非 CI 模式下，无 `expected` 的用例或交互输入耗尽时会调用 `input()` 等待人工输入；CI 模式会跳过人工复核项。
 
-CI 另外设了 `AKARI_TEST_TIME_SCALE=10` 来放宽超时，本地复现 CI 上的超时类失败时可以照搬。
-
-Git Bash 下如果输出是乱码，在命令前加 `PYTHONIOENCODING=UTF-8` —— `tester.py` 里的 `os.environ.setdefault` 在解释器启动后才执行，对 stdout 编码已经来不及了。
-
-CI 工作流见 `.github/workflows/run-builtin-tester.yml`。
+CI 工作流见 `.github/workflows/run-builtin-tester.yml`：先跑 `pytest tests/unit`（输出 `junit-unit.xml`），再跑 `tester.py`（输出 `junit.xml`），两份报告一并上送。
 
 ---
 

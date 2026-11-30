@@ -2,12 +2,13 @@
 
 import functools
 import inspect
+import re
 import time
 from types import UnionType
 from typing import TYPE_CHECKING, Union, get_args, get_origin
 
 from core.builtins.message.internal import I18NContext
-from core.builtins.parser.command import CommandParser
+from core.builtins.parser.command import CommandParser, command_allows_parallel, command_allows_without_enable
 from core.builtins.parser.hooks import (
     Continue,
     Handled,
@@ -115,9 +116,11 @@ async def _validate_recovery_target(
     # 有命令模板但当前客户端解析不出可用命令，视为过期建议；无模板模块允许透传
     if has_template and not _command_available_for_current_session(msg, module, command_first_word):
         return False
-    # 场景启用：非 base 且要求启用时，确认期间被禁用则放弃
+    # 场景启用：非 base 且要求启用时，确认期间被禁用则放弃。免启用命令不受影响。
     if not module.base and msg.session_info.require_enable_modules:
-        if command_first_word not in msg.session_info.enabled_modules:
+        if command_first_word not in msg.session_info.enabled_modules and not command_allows_without_enable(
+            msg, module, command_first_word
+        ):
             return False
     return True
 
@@ -188,6 +191,31 @@ async def _try_command_recovery(
     return True
 
 
+def _looks_like_command(msg: "Bot.MessageSession", modules) -> bool:
+    """判断消息是否形如一条已注册命令。
+
+    用于避免并行等待任务把命令当作回答消费；判定标准与 parser 的前缀路由一致，
+    只做不会改写会话状态的轻量检查。
+    """
+    text = normalize_space(msg.as_display(text_only=True))
+    if not text:
+        return False
+    aliases = ModulesManager.modules_aliases
+    for prefix in msg.session_info.prefixes:
+        if prefix and not text.startswith(prefix):
+            continue
+        body = text[len(prefix) :].strip()
+        if not body:
+            continue
+        first_word = body.split(maxsplit=1)[0]
+        if first_word in modules:
+            return True
+        for alias, target in aliases.items():
+            if alias.split(maxsplit=1)[0] == first_word and target.split(maxsplit=1)[0] in modules:
+                return True
+    return False
+
+
 async def parser(msg: "Bot.MessageSession"):
     """消息处理的主入口函数。
 
@@ -204,6 +232,9 @@ async def parser(msg: "Bot.MessageSession"):
         if isinstance(ready_result, Stop) and ready_result.scope == StopScope.MESSAGE:
             return
 
+        # 获取该平台和客户端的所有可用模块
+        modules = ModulesManager.return_modules_list(msg.session_info.target_from, msg.session_info.client_name)
+
         # 检查是否有等待此消息的任务（如等待用户回复）。入口策略可以明确让出等待路由，
         # 但仍允许消息继续进入普通命令/正则流程。
         wait_result = await _dispatch_stage(HookPoint.SESSION_BEFORE_WAIT, msg)
@@ -214,12 +245,14 @@ async def parser(msg: "Bot.MessageSession"):
         )
         if not skip_wait_tasks:
             # 独占等待任务或 callback 会消费消息；允许并行路由的等待任务则在完成等待后
-            # 继续进入命令/正则路由。
-            if await SessionTaskManager.check(msg, allow_wait_fallthrough=True):
+            # 继续进入命令/正则路由。命令消息不参与这类等待，否则会被当作回答吞掉，
+            # 并与续跑命令争抢执行锁。
+            if await SessionTaskManager.check(
+                msg,
+                allow_wait_fallthrough=True,
+                is_command_message=_looks_like_command(msg, modules),
+            ):
                 return
-
-        # 获取该平台和客户端的所有可用模块
-        modules = ModulesManager.return_modules_list(msg.session_info.target_from, msg.session_info.client_name)
 
         # 将消息转换为易读的显示格式
         msg.trigger_msg = normalize_space(msg.as_display())
@@ -278,7 +311,7 @@ async def parser(msg: "Bot.MessageSession"):
             if isinstance(claim_outcome, Stop):
                 return
 
-            if command_first_word:
+            if command_first_word and not _command_declares_parallel(msg, modules, command_first_word):
                 if not await try_acquire_execution_lock(msg):
                     await _dispatch_stage(
                         HookPoint.COMMAND_BEFORE_EXECUTE,
@@ -324,10 +357,22 @@ async def parser(msg: "Bot.MessageSession"):
         finally:
             # wait_* 的回复会话会共享根命令的 ExecutionState，但没有最终
             # 清理所有权。它仍可在 continuation 内主动 sleep／wait，从而
-            # 释放和重获同一 lease；这里只能由原始 parser 释放最终 lease，
-            if getattr(msg, "_execution_state_owner", True):
+            # 释放和重获同一 lease；本次 parser 实际取得过 lease 时必须由
+            # 自己释放，根 parser 结束时则兜底清理共享状态上的遗留 token。
+            if getattr(msg, "_execution_lock_token", None) is not None:
                 ExecutionLockList.remove(msg)
+            elif getattr(msg, "_execution_state_owner", True):
+                ExecutionLockList.remove(msg, force=True)
             await _dispatch_stage(HookPoint.FINISHED, msg)
+
+
+def _command_declares_parallel(msg: "Bot.MessageSession", modules, command_first_word: str) -> bool:
+    module = modules.get(command_first_word)
+    if module is None:
+        return False
+    if not any(getattr(meta, "parallel", False) for meta in module.command_list.set):
+        return False
+    return command_allows_parallel(msg, module, command_first_word)
 
 
 def _command_available_for_current_session(msg: "Bot.MessageSession", module: Module, command_first_word: str) -> bool:
@@ -391,7 +436,11 @@ async def _process_command(msg: "Bot.MessageSession", modules, disable_prefix, i
         command = msg.trigger_msg[len(msg.session_info.prefixes[0]) :]
 
     command = command.strip()
-    command_split: list = command.split(" ")  # 切割消息为单词列表
+    # 任意空白都算词间分隔，保留每个词在原文中的位置以便还原换行
+    words = list(re.finditer(r"\S+", command))
+    command_split: list = [word.group(0) for word in words]
+    if not command_split:
+        return ""
     # 别名改写会抹去用户实际输入的首词，退役策略的白名单依赖它
     msg.command_original_word = command_split[0]
 
@@ -426,9 +475,9 @@ async def _process_command(msg: "Bot.MessageSession", modules, disable_prefix, i
         # 获取别名对应的实际模块名
         real_name = ModulesManager.modules_aliases[max_alias]
 
-        # 重构命令：实际模块名 + 别名后的剩余参数
-        command_words = real_name.split(" ") + command_split[len(max_alias.split(" ")) :]
-        command = " ".join(command_words)
+        # 只替换别名词，其后的原始文字（含换行）原样保留
+        alias_word_count = len(max_alias.split(" "))
+        command = real_name + command[words[alias_word_count - 1].end() :]
         first_word = real_name.split(" ")[0]
 
     # 更新消息的触发命令
@@ -472,7 +521,13 @@ async def _execute_module(
             return
 
         none_templates = True  # 标记模块是否有命令模板
-        for func in module.command_list.get(msg.session_info.target_from):
+        # 模块是否按模板路由与查看者的权限无关，受限命令同样算作模板命令
+        for func in module.command_list.get(
+            msg.session_info.target_from,
+            show_required_superuser=True,
+            show_required_base_superuser=True,
+            show_required_admin=True,
+        ):
             if func.command_template:
                 none_templates = False
                 break
@@ -492,6 +547,8 @@ async def _execute_module(
             msg.parsed_msg = None
             for func in module.command_list.set:
                 if not func.command_template:
+                    if getattr(func, "parallel", False):
+                        ExecutionLockList.remove(msg)
                     # 显示“正在输入……”状态（如果用户启用）
                     if msg.session_info.typing_prompt_enabled:
                         await msg.start_typing()
@@ -973,7 +1030,13 @@ async def _execute_module_command(msg: "Bot.MessageSession", module, command_fir
     _typing = False
     try:
         command_parser = CommandParser(
-            module, msg=msg, module_name=command_first_word, command_prefixes=msg.session_info.prefixes
+            module,
+            msg=msg,
+            module_name=command_first_word,
+            command_prefixes=msg.session_info.prefixes,
+            # 受限命令保留在模板集合中，由 COMMAND_BEFORE_EXECUTE 策略给出权限提示，
+            # 否则无权使用时会误报语法错误
+            include_restricted=True,
         )
         try:
             parsed_msg = command_parser.parse(msg.trigger_msg)
@@ -982,6 +1045,9 @@ async def _execute_module_command(msg: "Bot.MessageSession", module, command_fir
         command: CommandMeta = parsed_msg[0]
         msg.parsed_msg = parsed_msg[1]
         Logger.trace("Parsed message: " + str(msg.parsed_msg))
+
+        if command.parallel:
+            ExecutionLockList.remove(msg)
 
         authorize_result = await _dispatch_stage(
             HookPoint.COMMAND_BEFORE_EXECUTE,

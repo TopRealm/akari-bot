@@ -1,6 +1,8 @@
 # Environment Variables
 *.env
 .worktrees/*
+.pre-commit-cache/*
+akari_bot_i18n/*
 
 # Runtime Lock & Process Files
 .bot.lock
@@ -103,7 +105,7 @@ modules/phigros/assets/song_info.json
 /data/retired/*
 
 # WebUI
-webui/*
+/data/webui/*
 
 # ==========
 # Testing & CI
@@ -114,12 +116,15 @@ bots/test/*
 modules/test/*
 
 # Test Files
+akari_test_config_*
+akari_test_union_merge_logs_*
 /test*.*
 !tester.py
 
 # CI Test Report
-junit.xml
+junit*.xml
 test_result.log
+.pytest_cache/
 
 # ==========
 # Legacy
@@ -131,3 +136,5 @@ assets/modules_list.json
 assets/schedulers_list.json
 
 matrix_store
+
+webui/*

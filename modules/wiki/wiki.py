@@ -9,6 +9,7 @@ from core.builtins.message.internal import (
     Button,
     ButtonFrame,
     ButtonRows,
+    Card,
     I18NContext,
     Markdown,
     Plain,
@@ -82,6 +83,9 @@ WIKI_RENDER_MODE_KEY = "wiki_render_mode"
 WIKI_RENDER_MODE_BUTTON = "button"
 WIKI_RENDER_MODE_AUTO = "auto"
 WIKI_RENDER_MODE_OFF = "off"
+WIKI_MESSAGE_STYLE_KEY = "wiki_message_style"
+WIKI_MESSAGE_STYLE_TEXT = "text"
+WIKI_MESSAGE_STYLE_CARD = "card"
 
 
 class _WikiMessageTracker:
@@ -117,10 +121,26 @@ def _wiki_render_mode(session: Bot.MessageSession | QueryInfo) -> str:
         return WIKI_RENDER_MODE_AUTO
     target_union = session.session_info.target_union_info
     configured = (target_union.target_data or {}).get(WIKI_RENDER_MODE_KEY) if target_union else None
+    if _wiki_message_style(session) == WIKI_MESSAGE_STYLE_CARD and configured != WIKI_RENDER_MODE_OFF:
+        return WIKI_RENDER_MODE_AUTO
     if configured not in {WIKI_RENDER_MODE_BUTTON, WIKI_RENDER_MODE_AUTO, WIKI_RENDER_MODE_OFF}:
         return WIKI_RENDER_MODE_BUTTON if session.session_info.support_button else WIKI_RENDER_MODE_AUTO
     if configured == WIKI_RENDER_MODE_BUTTON and not session.session_info.support_button:
         return WIKI_RENDER_MODE_AUTO
+    return configured
+
+
+def _wiki_message_style(session: Bot.MessageSession | QueryInfo) -> str:
+    if (
+        not isinstance(session, MessageSession)
+        or session.session_info.client_name != "QQBot"
+        or not session.session_info.support_card
+    ):
+        return WIKI_MESSAGE_STYLE_TEXT
+    target_union = session.session_info.target_union_info
+    configured = (target_union.target_data or {}).get(WIKI_MESSAGE_STYLE_KEY) if target_union else None
+    if configured not in {WIKI_MESSAGE_STYLE_TEXT, WIKI_MESSAGE_STYLE_CARD}:
+        return WIKI_MESSAGE_STYLE_TEXT
     return configured
 
 
@@ -139,6 +159,21 @@ def _template_invocation(page, source, headers, language=None, *, allow_empty=Fa
     return TemplateInvocation(source, page.info.api, page.title, page.id, page.info, dict(headers), language)
 
 
+async def _render_template_preview_message(invocation, session, *, source=None, invocations=None):
+    try:
+        kwargs = {}
+        if source is not None:
+            kwargs["source"] = source
+        if invocations is not None:
+            kwargs["invocations"] = invocations
+        return Image(await generate_template_preview(invocation, session, **kwargs))
+    except TemplatePreviewError as error:
+        return I18NContext(error.key)
+    except Exception:
+        Logger.exception("Failed to render Wiki template preview: ")
+        return I18NContext("wiki.message.template_preview.unavailable")
+
+
 def _build_template_preview_callback(invocation, tracker, *, source=None, invocations=None, preload_session=None):
     created = time.monotonic()
     attempted = False
@@ -146,18 +181,7 @@ def _build_template_preview_callback(invocation, tracker, *, source=None, invoca
     start_lock = asyncio.Lock()
 
     async def prepare(session):
-        try:
-            kwargs = {}
-            if source is not None:
-                kwargs["source"] = source
-            if invocations is not None:
-                kwargs["invocations"] = invocations
-            return Image(await generate_template_preview(invocation, session, **kwargs))
-        except TemplatePreviewError as error:
-            return I18NContext(error.key)
-        except Exception:
-            Logger.exception("Failed to preload Wiki template preview: ")
-            return I18NContext("wiki.message.template_preview.unavailable")
+        return await _render_template_preview_message(invocation, session, source=source, invocations=invocations)
 
     async def preload(session=None):
         nonlocal task
@@ -753,12 +777,14 @@ async def _query_pages_impl(
         headers = target.headers
         prefix = target.prefix
         render_mode = _wiki_render_mode(session)
+        message_style = _wiki_message_style(session)
     elif isinstance(session, QueryInfo):
         start_wiki = session.api
         interwiki_list = {}
         headers = session.headers
         prefix = session.prefix
         render_mode = WIKI_RENDER_MODE_AUTO
+        message_style = WIKI_MESSAGE_STYLE_TEXT
     else:
         raise TypeError("Session must be Bot.MessageSession or QueryInfo.")
 
@@ -931,7 +957,7 @@ async def _query_pages_impl(
                     template
                     and preview_enabled
                     and isinstance(session, Bot.MessageSession)
-                    and session.session_info.support_button
+                    and (session.session_info.support_button or message_style == WIKI_MESSAGE_STYLE_CARD)
                     and session.session_info.support_image
                     and Bot.Info.web_render_status
                     and render_mode != WIKI_RENDER_MODE_OFF
@@ -969,6 +995,8 @@ async def _query_pages_impl(
                         or r.is_disambiguation
                         or r.is_forum_topic
                     )
+                    card_mode = message_style == WIKI_MESSAGE_STYLE_CARD and render_allowed and bool(r.link)
+                    card_description = None
                     if display_before_title and display_before_title != display_title:
                         if r.before_page_property == "template" and r.page_property == "page":
                             plain_slice.append(
@@ -1027,9 +1055,26 @@ async def _query_pages_impl(
                         if isinstance(session, Bot.MessageSession) and r.is_disambiguation and r.disambiguation_blocks:
                             plain_slice.extend(_build_disambiguation_output(session, r, iw_prefix))
                         elif r.desc and not r.is_talk_page:
-                            plain_slice.append(_format_page_desc(r.desc, session))
+                            if card_mode:
+                                card_description = r.desc
+                            else:
+                                plain_slice.append(_format_page_desc(r.desc, session))
 
-                    if r.link:
+                    if card_mode and card_description and card_description.strip():
+                        page_image_url = None
+                        if not r.revision_id and not r.diff_data:
+                            image_wiki = WikiLib(r.info.api, headers)
+                            image_wiki.wiki_info = r.info
+                            page_image_url = await image_wiki.get_page_image(r.id)
+                        plain_slice.append(
+                            Card(
+                                title=display_title or r.title,
+                                description=card_description,
+                                url=r.link,
+                                pic_url=page_image_url,
+                            )
+                        )
+                    elif r.link:
                         plain_slice.append(Url(r.link, trusted=True if r.info.is_allowed else None))
 
                     if r.file:
@@ -1311,12 +1356,13 @@ async def _query_pages_impl(
             and len(preview_invocations) == preview_page_count
             and len({item.api for item in preview_invocations}) == 1
         )
+        automatic_template_preview = preview_ready and message_style == WIKI_MESSAGE_STYLE_CARD
         if preview_ready:
             render_infobox_list.clear()
             render_section_list.clear()
             render_button_items.clear()
         has_message_content = bool(msg_list) or bool(render_button_items)
-        if preview_ready and has_message_content:
+        if preview_ready and has_message_content and not automatic_template_preview:
             preview_label = session.t("wiki.message.template_preview.button")
             msg_list.append(
                 ButtonFrame(
@@ -1390,6 +1436,7 @@ async def _query_pages_impl(
                     not dl_list,
                     not wait_list,
                     not wait_possible_list,
+                    not automatic_template_preview,
                 ]
             ):
                 try:
@@ -1467,6 +1514,13 @@ async def _query_pages_impl(
                     preview = await file_preview(f, session.session_info)
                     if preview:
                         await send_message(preview, quote=False)
+
+        async def template_preview():
+            if automatic_template_preview:
+                result = await _render_template_preview_message(
+                    preview_invocations[0], session, source=preview_source, invocations=preview_invocations
+                )
+                await send_message(result, quote=False)
 
         async def wait_confirm():
             if wait_msg_list and session.session_info.support_wait:
@@ -1567,7 +1621,7 @@ async def _query_pages_impl(
                     )
 
         async def _bgtask():
-            await _gather_background(image_and_audio(), wait_confirm(), infobox(), section())
+            await _gather_background(image_and_audio(), wait_confirm(), infobox(), section(), template_preview())
 
         await _start_background_with_release(session, _bgtask, name="wiki-query-background")
 

@@ -7,7 +7,7 @@ from core.builtins.message.elements import ActionTextElement, PlainElement
 from core.builtins.session.info import SessionInfo
 from core.builtins.session.internal import MessageSession
 from core.builtins.utils import command_prefix
-from core.config.base import CoreConfig
+from core.config.core import CoreConfig
 from core.database.models import SenderUnionInfo, TargetUnionInfo
 from core.logger import Logger
 from core.tester import func_case, Tester
@@ -56,11 +56,24 @@ def _render(support_button: bool = False, can_edit: bool = True) -> list:
 
 def _test_sender_rows_default_to_enabled() -> bool:
     rows = build_sender_rows(_make_msg())
-    if len(rows) != 3:
-        Logger.error(f"Sender panel should list exactly three settings, got {len(rows)}")
+    if len(rows) != 4:
+        Logger.error(f"Sender panel should list exactly four settings, got {len(rows)}")
         return False
-    if any(row.value != "已开启" for row in rows if row.label != "深色模式"):
-        Logger.error(f"Sender settings should default to enabled, got {[r.value for r in rows]}")
+    toggles = {"输入提示", "拼写检查"}
+    if any(row.value != "已开启" for row in rows if row.label in toggles):
+        Logger.error(f"Sender toggles should default to enabled, got {[r.value for r in rows]}")
+        return False
+    timezone_row = _row_by_label(rows, "显示时区")
+    if not timezone_row or timezone_row.value != "UTC+8":
+        Logger.error(f"Display timezone should follow the scene offset, got {timezone_row and timezone_row.value}")
+        return False
+    return True
+
+
+def _test_sender_timezone_row_carries_current_value() -> bool:
+    row = _row_by_label(build_sender_rows(_make_msg()), "显示时区")
+    if not row or row.command != "setup timezone +8":
+        Logger.error(f"Display timezone should prefill its command, got {row and row.command!r}")
         return False
     return True
 
@@ -72,8 +85,8 @@ def _test_target_prefix_and_cooldown_defaults() -> bool:
     if not prefix_row or prefix_row.value != "无":
         Logger.error(f"An unset custom prefix should read 无, got {prefix_row and prefix_row.value}")
         return False
-    if not cooldown_row or cooldown_row.value != "0 秒":
-        Logger.error(f"Cooldown should default to 0 秒, got {cooldown_row and cooldown_row.value}")
+    if not cooldown_row or cooldown_row.value != "已关闭":
+        Logger.error(f"Cooldown should default to 已关闭, got {cooldown_row and cooldown_row.value}")
         return False
     return True
 
@@ -326,10 +339,26 @@ def _test_help_buttons_present() -> bool:
     return True
 
 
+def _test_cooldown_row_reports_command_overrides() -> bool:
+    row = _row_by_label(
+        build_target_rows(_make_msg(target_data={"cooldown_time": 5, "command_cooldowns": {"wordle": 30, "ai": 0}})),
+        "命令冷却",
+    )
+    if not row or row.value != "5 秒（另有 2 个命令单独设置）":
+        Logger.error(f"The cooldown row should report command-level overrides, got {row and row.value!r}")
+        return False
+    off_row = _row_by_label(build_target_rows(_make_msg(target_data={"command_cooldowns": {"wordle": 30}})), "命令冷却")
+    if not off_row or off_row.value != "已关闭（另有 1 个命令单独设置）" or off_row.command != "setup cooldown off":
+        Logger.error(f"A disabled scene cooldown should render 已关闭 and offer off, got {off_row}")
+        return False
+    return True
+
+
 @func_case
 async def test_setup_panel(tester: Tester):
     """modules.core.common_tools.setup: 设置面板构造测试"""
     await tester.test(_test_sender_rows_default_to_enabled, "个人设置默认开启测试")
+    await tester.test(_test_sender_timezone_row_carries_current_value, "显示时区预填当前值测试")
     await tester.test(_test_target_prefix_and_cooldown_defaults, "场景设置默认值测试")
     await tester.test(_test_mute_row_wording, "静音项措辞测试")
     await tester.test(_test_sign_row_follows_petal_config, "签到项随配置测试")
@@ -338,6 +367,7 @@ async def test_setup_panel(tester: Tester):
     await tester.test(_test_invalid_prompt_row, "模块不存在提示项测试")
     await tester.test(_test_emote_row_follows_setting, "表情资源设置行测试")
     await tester.test(_test_commands_carry_current_value, "命令预填当前值测试")
+    await tester.test(_test_cooldown_row_reports_command_overrides, "命令冷却行展示单独设置数量测试")
     await tester.test(_test_rows_carry_no_prefix, "设置行不含前缀测试")
     await tester.test(_test_every_row_gets_an_inline_entry, "每行均有入口测试")
     await tester.test(_test_one_line_per_setting_on_qqbot, "QQ 上每项独占一行测试")

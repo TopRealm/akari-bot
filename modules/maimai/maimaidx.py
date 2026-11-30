@@ -568,7 +568,7 @@ async def _(msg: Bot.MessageSession):
     await unbind_lx_account(msg)
 
 
-@mai.command("switch {{I18N:maimai.help.switch}}", required_superuser=True)
+@mai.command("switch {{I18N:maimai.help.switch}}")
 async def _(msg: Bot.MessageSession):
     prefix = msg.session_info.prefixes[0]
     await switch_source(
@@ -733,7 +733,7 @@ async def _(msg: Bot.MessageSession, level: str, page: str | None = None):
         await msg.finish(output)
 
 
-@mai.command("update [--no-cover]", required_superuser=True)
+@mai.command("update [--no-cover]", required_superuser=True, parallel=True)
 async def _(msg: Bot.MessageSession, no_cover: bool = False):
     if no_cover:
         actions = await update_alias() and await total_list.update()

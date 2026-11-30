@@ -1,14 +1,14 @@
 from decimal import Decimal, ROUND_UP
 
 from core.builtins.session.info import SessionInfo
-from core.config.base import CoreConfig
+from core.config.core import CoreConfig
 from .config import AiConfig
 
 cost_to_petal = Decimal(str(max(0, AiConfig.ai_cost_to_petal)))
 PREDICT_INPUT_TOKEN = 100
-PREDICT_CACHE_READ_TOKEN = 200
+PREDICT_CACHE_READ_TOKEN = 1800
 PREDICT_CACHE_WRITE_TOKEN = 0
-PREDICT_OUTPUT_TOKEN = 200
+PREDICT_OUTPUT_TOKEN = 100
 ONE_M = Decimal("1000000")
 
 
