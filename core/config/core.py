@@ -1,6 +1,6 @@
 """通用核心配置模板。"""
 
-from core.config.decorator import on_config
+from core.builtins.config.decorator import on_config
 from core.constants.default import (
     base_superuser_default,
     bug_report_url_default,
@@ -31,6 +31,7 @@ class CoreConfig:
     use_secrets_random: bool = False
     ffmpeg_path: str = ""
     media_compression_threshold: float = 10
+    proxy_disable_ssl: bool = False
 
     # 身份与权限
     base_superuser: list = base_superuser_default
@@ -77,7 +78,7 @@ class CoreConfig:
     petal_sign_max: int = 12
     petal_sign_rate: float = 0.5
     petal_reset_crontab: str = "0 0 1 * *"
-    petal_rebate_rate: float = 0.2
+    petal_keep_rate: float = 0.1
 
     # 玩笑
     enable_joke: bool = True

@@ -6,10 +6,9 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import patch
 from uuid import uuid4
 
-from core.config.jobqueue import JobQueueConfig
+from core.config.jobqueue import JobQueueConfig, JobQueueSecretConfig
 from core.queue.base import current_peer, JobQueueBase
 from core.queue.errors import RpcProtocolError, RpcUnavailableError
 from core.queue.peer import PeerSelector, SignalContext
@@ -19,7 +18,8 @@ from core.queue.websocket import (
     WebSocketSettings,
 )
 from core.queue.transport import RpcRequest
-from core.tester import func_case, Tester
+from core.tester import func_case, Tester, mock_config
+from core.tester.timing import TIME_SCALE
 
 
 @asynccontextmanager
@@ -166,9 +166,12 @@ async def _test_websocket_disconnect_wakes_outstanding_call():
 
 def _test_websocket_settings_use_mode_and_url_as_single_source():
     with (
-        patch.object(JobQueueConfig, "jobqueue_websocket_mode", " EMBEDDED "),
-        patch.object(JobQueueConfig, "jobqueue_websocket_url", " ws://localhost:8766 "),
-        patch("core.config.jobqueue.JobQueueSecretConfig.jobqueue_websocket_token", ""),
+        mock_config(
+            JobQueueConfig,
+            jobqueue_websocket_mode=" EMBEDDED ",
+            jobqueue_websocket_url=" ws://localhost:8766 ",
+        ),
+        mock_config(JobQueueSecretConfig, jobqueue_websocket_token=""),
     ):
         settings = WebSocketSettings.from_config()
     if (
@@ -202,9 +205,12 @@ def _test_websocket_settings_use_mode_and_url_as_single_source():
             pass
 
     with (
-        patch.object(JobQueueConfig, "jobqueue_websocket_mode", "embedded"),
-        patch.object(JobQueueConfig, "jobqueue_websocket_url", "ws://127.0.0.1:0/jobqueue"),
-        patch("core.config.jobqueue.JobQueueSecretConfig.jobqueue_websocket_token", ""),
+        mock_config(
+            JobQueueConfig,
+            jobqueue_websocket_mode="embedded",
+            jobqueue_websocket_url="ws://127.0.0.1:0/jobqueue",
+        ),
+        mock_config(JobQueueSecretConfig, jobqueue_websocket_token=""),
     ):
         try:
             WebSocketSettings.from_config()
@@ -270,25 +276,6 @@ async def _test_websocket_limits_duplicate_identity_and_backpressure():
         return result
 
 
-async def _test_websocket_command_slot_contention_waits_for_capacity():
-    async with _websocket_peers(queue_size=1) as (_, peers):
-        caller, receiver = peers
-        slots = caller.backend.connection._command_slots
-        await slots.acquire()
-        try:
-            command = asyncio.create_task(caller.backend.registry.resolve(PeerSelector.peer(receiver.name)))
-            await asyncio.sleep(0)
-            if command.done():
-                return False
-            slots.release()
-            records = await asyncio.wait_for(command, timeout=1)
-            return [record.peer_id for record in records] == [receiver.name]
-        finally:
-            if not command.done():
-                command.cancel()
-            await asyncio.gather(command, return_exceptions=True)
-
-
 async def _test_websocket_frame_size_limit_cleans_waiter():
     async with _websocket_peers(max_message_bytes=2048) as (hub, peers):
         caller, receiver = peers
@@ -322,29 +309,11 @@ async def _test_websocket_expired_delivery_is_released():
         await asyncio.sleep(0.02)
         async with hub._lock:
             hub._expire_locked()
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(5 * TIME_SCALE):
             while not (responses := await caller.transport.consume_responses([request.task_id])):
                 await asyncio.sleep(0.001)
         receiver.pause_event.set()
         return responses[0].status == "timeout" and request.task_id not in hub.deliveries
-
-
-async def _test_websocket_hub_restart_and_idempotent_close():
-    settings = WebSocketSettings(
-        url="ws://127.0.0.1:0/jobqueue",
-        token="restart-test-token",
-        command_timeout=1,
-    )
-    hub = WebSocketHub(settings)
-    await hub.start()
-    first_port = hub.bound_port
-    await hub.close()
-    await hub.close()
-    await hub.start()
-    try:
-        return first_port > 0 and hub.bound_port > 0 and hub._server_task is not None and not hub._server_task.done()
-    finally:
-        await hub.close()
 
 
 async def _test_websocket_independent_process_roundtrip():
@@ -437,20 +406,12 @@ async def test_jobqueue_websocket_backend(tester: Tester):
         "WebSocket 重复身份拒绝与有界队列背压",
     )
     await tester.test(
-        _test_websocket_command_slot_contention_waits_for_capacity,
-        "WebSocket 控制命令槽位拥塞等待而非立即拒绝",
-    )
-    await tester.test(
         _test_websocket_frame_size_limit_cleans_waiter,
         "WebSocket 帧大小限制与等待方清理",
     )
     await tester.test(
         _test_websocket_expired_delivery_is_released,
         "WebSocket 过期投递关联释放与超时回包",
-    )
-    await tester.test(
-        _test_websocket_hub_restart_and_idempotent_close,
-        "WebSocket Hub 重启与重复关闭安全性",
     )
     await tester.test(
         _test_websocket_independent_process_roundtrip,

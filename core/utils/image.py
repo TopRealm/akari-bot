@@ -10,7 +10,7 @@ from jinja2 import FileSystemLoader, Environment
 
 from core.builtins.message.chain import MessageChain, MessageNodes
 from core.builtins.message.elements import PlainElement, ImageElement, EmbedElement
-from core.config.base import CoreConfig
+from core.config.core import CoreConfig
 from core.constants.path import templates_path
 from core.logger import Logger
 from core.utils.cache import random_cache_path
@@ -124,7 +124,13 @@ async def msgchain2image(
         fi.write(html_content)
 
     Logger.info("[WebRender] Converting message chain...")
-    pic_list = await web_render.element_screenshot(ElementScreenshotOptions(content=html_content, element=[".botbox"]))
+    pic_list = await web_render.element_screenshot(
+        ElementScreenshotOptions(
+            content=html_content,
+            element=[".botbox"],
+            dark_mode=getattr(session, "dark_mode", False),
+        )
+    )
     if not pic_list:
         Logger.exception("[WebRender] Generation Failed.")
         return False

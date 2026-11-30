@@ -2,70 +2,33 @@ import asyncio
 import time
 import traceback
 from types import FunctionType
-from typing import Any, Callable
+from typing import Any
 
 from core.builtins.message.chain import MessageChain, match_kecode
 from core.builtins.message.elements import PlainElement
+from core.builtins.parser.message import match_hash_cache, parser
 from core.constants.exceptions import SessionFinished
 from core.database.models import SenderUnionInfo, TargetUnionInfo
+from core.loader import ModulesManager
 from core.logger import Logger
 from core.tester.mock.database import close_db, get_last_init_error, init_db
+from core.tester.mock.environment import MockEnvironment
 from core.tester.mock.loader import load_modules
-from core.tester.mock.parser import parser
 from core.tester.mock.random import Random
 from core.tester.mock.session import MockMessageSession
 from core.utils.container import ExpiringTempDict
 from .decorator import CaseEntry
 from .expectations import Expectation
+from .tasks import cancel_orphan_tasks, cancel_task
 from .timing import TIME_SCALE
 
 # 无进展看门狗随测试时限系数放大，但封顶 5 倍：慢机器上子测试可以更久，
 # 真正卡死时也不能让单个用例占用整个 CI 任务太久。
 DEFAULT_FUNCTION_TEST_TIMEOUT = 120.0 * min(TIME_SCALE, 5.0)
-FUNCTION_TEST_CANCEL_TIMEOUT = 1.0 * TIME_SCALE
 
 
 class _FunctionTestNoProgress(Exception):
     pass
-
-
-def _consume_task_result(task: asyncio.Task) -> None:
-    if task.cancelled():
-        return
-    try:
-        task.exception()
-    except asyncio.CancelledError:
-        pass
-
-
-async def _cancel_task(task: asyncio.Task) -> bool:
-    if task.done():
-        await asyncio.gather(task, return_exceptions=True)
-        return True
-    task.cancel()
-    done, _ = await asyncio.wait((task,), timeout=FUNCTION_TEST_CANCEL_TIMEOUT)
-    if task not in done:
-        task.cancel()
-        task.add_done_callback(_consume_task_result)
-        return False
-    await asyncio.gather(task, return_exceptions=True)
-    return True
-
-
-async def _cancel_orphan_tasks(baseline: set[asyncio.Task] | None = None) -> bool:
-    current = asyncio.current_task()
-    tasks = [
-        task
-        for task in asyncio.all_tasks()
-        if task is not current
-        and not task.done()
-        and not task.get_name().startswith("function-test-progress:")
-        and (baseline is None or task not in baseline)
-    ]
-    if not tasks:
-        return True
-    completed = await asyncio.gather(*(_cancel_task(task) for task in tasks))
-    return all(completed)
 
 
 def _infrastructure_error(input_, expected, message: str) -> list[dict]:
@@ -95,7 +58,13 @@ async def run_case_entry(entry: CaseEntry, is_ci: bool = False) -> list[dict]:
 
         start = time.perf_counter()
         timeout = entry.get("timeout")
-        result = await run_test_case(entry["input"], entry["expected"], entry["func"], is_ci, timeout=timeout)
+        result = await run_test_case(
+            entry["input"],
+            entry["expected"],
+            is_ci,
+            timeout=timeout,
+            environment=entry.get("environment"),
+        )
         elapsed = time.perf_counter() - start
         if "exception" in result and isinstance(result["expected"], Expectation):
             match = await result["expected"].match(result)
@@ -107,10 +76,9 @@ async def run_case_entry(entry: CaseEntry, is_ci: bool = False) -> list[dict]:
             pass
         return [result]
     finally:
-        # Integration cases can start queue pollers, waiters, or platform tasks.
-        # They share the event loop and in-memory database with later cases, so a
-        # detached task must not survive the database context it captured.
-        if not await _cancel_orphan_tasks(baseline_tasks):
+        # 注册表案例会启动队列轮询、等待器等后台任务，它们与后续案例共享事件循环与
+        # 内存数据库，不能带着已经失效的数据库上下文继续运行。
+        if not await cancel_orphan_tasks(baseline_tasks):
             message = "Registry test left a task that did not finish cancellation cleanup."
             Logger.error(message)
             raise RuntimeError(message)
@@ -184,9 +152,9 @@ async def run_function_entry(
                     raise _FunctionTestNoProgress
             finally:
                 if progress_task is not None and not progress_task.done():
-                    await _cancel_task(progress_task)
+                    await cancel_task(progress_task)
                 if not function_task.done():
-                    cleanup_pending = not await _cancel_task(function_task)
+                    cleanup_pending = not await cancel_task(function_task)
         if isinstance(returned, TesterClass):
             tester = returned
     except _FunctionTestNoProgress:
@@ -204,7 +172,7 @@ async def run_function_entry(
         if active_test:
             message += f" while running {active_test!r}"
         Logger.error(f"{message}.")
-        cleanup_pending = not await _cancel_orphan_tasks(baseline_tasks) or cleanup_pending
+        cleanup_pending = not await cancel_orphan_tasks(baseline_tasks) or cleanup_pending
         return {
             "timeout": True,
             "time_cost": elapsed,
@@ -220,10 +188,10 @@ async def run_function_entry(
     except BaseException:
         error = traceback.format_exc()
         Logger.exception(f"Error running test function {fn.__name__}:")
-        cleanup_pending = not await _cancel_orphan_tasks(baseline_tasks) or cleanup_pending
+        cleanup_pending = not await cancel_orphan_tasks(baseline_tasks) or cleanup_pending
         return {"error": error, "cleanup_pending": cleanup_pending}
 
-    cleanup_pending = not await _cancel_orphan_tasks(baseline_tasks) or cleanup_pending
+    cleanup_pending = not await cancel_orphan_tasks(baseline_tasks) or cleanup_pending
 
     elapsed = time.perf_counter() - start
     entries = tester.get_entries()
@@ -240,23 +208,27 @@ async def run_function_entry(
 async def run_test_case(
     input_: str | list[str] | tuple[str, ...],
     expected: Expectation | None = None,
-    casetest_target: Callable | None = None,
     is_ci: bool = False,
     timeout: float | None = None,
+    environment: MockEnvironment | None = None,
 ):
     async def _run_test():
+        env = environment or MockEnvironment()
         try:
-            await TargetUnionInfo.resolve_union("TEST|Console|0")
-            sender_union_info = await SenderUnionInfo.resolve_union("TEST|0")
-            await sender_union_info.edit_attr("superuser", True)
+            target_union_info = await TargetUnionInfo.resolve_union(env.target_id)
+            sender_union_info = await SenderUnionInfo.resolve_union(env.sender_id)
+            await sender_union_info.edit_attr("superuser", env.superuser)
+            if not env.require_enable and not target_union_info.modules:
+                # 默认语义是“场景内模块全开”，落成真实启用状态后模块启停命令仍有意义
+                await target_union_info.config_module(list(ModulesManager.return_modules_list()))
         except Exception:
             pass
 
-        msg = MockMessageSession(input_, is_ci=is_ci)
+        msg = MockMessageSession(input_, is_ci=is_ci, environment=env)
         await msg.async_init(msg.trigger_msg)
 
-        if casetest_target is not None:
-            setattr(msg, "_casetest_target", casetest_target)
+        # 同一入口连续投递的消息彼此独立；生产侧防自触发循环的指纹缓存会误伤后续用例
+        match_hash_cache.data.clear()
 
         try:
             await parser(msg)

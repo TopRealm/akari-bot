@@ -6,15 +6,22 @@ from core.builtins.message.elements import ButtonFrameElement, PlainElement, Ima
 from core.builtins.message.internal import Button
 from core.builtins.session.info import SessionInfo
 from core.builtins.session.bot_state import BotState
-from core.builtins.session.internal import MessageSession, I18NContext
+from core.builtins.session.internal import MessageSession, I18NContext, normalize_confirm_token
 from core.builtins.utils import confirm_command
-from core.config.base import CoreConfig
+from core.config.core import CoreConfig
 from core.constants.exceptions import SessionFinished
+from core.tester.mock.environment import MockEnvironment
 from core.utils.button import bind_callback_reply_ids
 
 
 class MockMessageSession(MessageSession):
-    def __init__(self, trigger_msg=None, parent_session=None, is_ci=False):
+    def __init__(
+        self,
+        trigger_msg=None,
+        parent_session=None,
+        is_ci=False,
+        environment: MockEnvironment | None = None,
+    ):
         if isinstance(trigger_msg, (list, tuple)):
             self._script = list(trigger_msg)
             self.trigger_msg = self._script.pop(0) if self._script else ""
@@ -29,15 +36,18 @@ class MockMessageSession(MessageSession):
         # 记录随消息下发的按钮数据，供测试断言使用；不计入 action 以免影响数量类断言。
         self.buttons = []
         self.parent_session = parent_session
+        # 等待产生的回复会话沿用发起会话的环境，平台与权限设定才不会在中途丢失。
+        self.environment = environment or getattr(parent_session, "environment", None) or MockEnvironment()
 
     async def async_init(self, msg):
+        environment = self.environment
         self.session_info = await SessionInfo.assign(
-            target_id="TEST|Console|0",
-            client_name="TEST",
-            target_from="TEST",
-            sender_id="TEST|0",
-            sender_from="TEST",
-            sender_name="TEST",
+            target_id=environment.target_id,
+            client_name=environment.client_name,
+            target_from=environment.target_from,
+            sender_id=environment.sender_id,
+            sender_from=environment.sender_from,
+            sender_name=environment.sender_name,
             messages=MessageChain.assign(msg),
         )
 
@@ -130,7 +140,7 @@ class MockMessageSession(MessageSession):
             self.action.append(f"(unrestrict {x})")
         return None if wait else f"mock-task-{len(self.action)}"
 
-    async def kick_member(self, user_id, reason=None):
+    async def kick_member(self, user_id, reason=None, wait=False):
         if isinstance(user_id, str):
             user_id = [user_id]
 
@@ -173,8 +183,11 @@ class MockMessageSession(MessageSession):
     async def remove_reaction(self, emoji):
         self.action.append(f"(remove reaction {emoji})")
 
-    async def check_native_permission(self):
-        return True
+    async def check_native_permission(self, user_id=None):
+        """测试环境不提供平台成员数据，仅在具备管理员身分时把发话者视为管理员。"""
+        if user_id is not None and user_id != self.session_info.sender_id:
+            return False
+        return self.environment.admin
 
     async def check_bot_state(self) -> BotState:
         """Provide deterministic platform-state data to modules under the test parser."""
@@ -223,17 +236,24 @@ class MockMessageSession(MessageSession):
         no_confirm_action=True,
         release_execution_lock=True,
         consume_any_message=False,
+        confirm_token=None,
     ):
-        if CoreConfig.no_confirm:
+        strict_mode = confirm_token is not None
+        if CoreConfig.no_confirm and not strict_mode:
             return no_confirm_action
+        token = normalize_confirm_token(self.session_info, confirm_token) if strict_mode else None
 
         if message_chain:
             message_chain = get_message_chain(self.session_info, message_chain)
         else:
             message_chain = MessageChain.assign(I18NContext("core.message.confirm"))
-        if append_instruction:
+
+        if strict_mode:
+            message_chain.append(I18NContext("message.wait.confirm.prompt.strict", token=token))
+        elif append_instruction:
             message_chain.append(I18NContext("message.wait.confirm.prompt"))
-        if self.session_info.support_button:
+
+        if not strict_mode and self.session_info.support_button:
             message_chain.append(Button(self.session_info.locale.t("message.button.yes"), "confirm_yes"))
             message_chain.append(Button(self.session_info.locale.t("message.button.no"), "confirm_no"))
         await self.send_message(message_chain)
@@ -245,6 +265,8 @@ class MockMessageSession(MessageSession):
                 result = self._script.pop(0)
                 if delete:
                     await self.delete()
+                if strict_mode:
+                    return str(result).strip() == token
                 if result in confirm_command:
                     return True
                 return False
@@ -253,6 +275,8 @@ class MockMessageSession(MessageSession):
                 result = input(f"{confirm_prompt}\nConfirm: ")
                 if delete:
                     await self.delete()
+                if strict_mode:
+                    return str(result).strip() == token
                 if result in confirm_command:
                     return True
                 return False
@@ -269,17 +293,12 @@ class MockMessageSession(MessageSession):
         delete=False,
         timeout=120,
         append_instruction=True,
-        possibly_choices=None,
     ):
         confirm_prompt = None
         if message_chain:
             message_chain = get_message_chain(self.session_info, message_chain)
             if append_instruction:
                 message_chain.append(I18NContext("message.wait.next_message.prompt"))
-            if possibly_choices and self.session_info.support_button:
-                for row in possibly_choices:
-                    for show, value in row.items():
-                        message_chain.append(Button(show, value))
             await self.send_message(message_chain, quote)
             confirm_prompt = "\n".join(
                 [x.text if isinstance(x, PlainElement) else str(x) for x in message_chain.as_sendable()]
@@ -402,7 +421,12 @@ class MockMessageSession(MessageSession):
         await asyncio.sleep(s)
 
     async def check_permission(self):
-        return True
+        info = self.session_info
+        if info.sender_union_info is not None and info.sender_union_info.superuser:
+            return True
+        if info.sender_union_id and info.sender_union_id in (info.custom_admins or []):
+            return True
+        return await self.check_native_permission()
 
     async def call_onebot_api(self, api_name, **kwargs):
         pass

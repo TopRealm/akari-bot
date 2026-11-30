@@ -1,5 +1,6 @@
 """Bot.send_direct_message_to_union_target 单元测试 - 按消息通道去重的组内推送。"""
 
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from core.alive import Alive
@@ -29,13 +30,15 @@ async def _push(union_id: str, message, alive: dict | None = None) -> list[tuple
     return calls
 
 
-async def _bind(prefix: str, *targets: tuple[str, int]) -> str:
+async def _bind(prefix: str, *targets: tuple[str, int], priority: dict[str, int] | None = None) -> str:
     head_client, head_channel = targets[0]
     union = await TargetUnionInfo.resolve_union(f"{head_client}|Group|{prefix}")
     for client, _ in targets[1:]:
         await union.bind_id(f"{client}|Group|{prefix}")
     for client, channel in targets:
         await TargetUnionBind.filter(target_id=f"{client}|Group|{prefix}").update(channel_id=channel)
+    for client, value in (priority or {}).items():
+        await TargetUnionBind.set_push_priority(f"{client}|Group|{prefix}", value)
     return union.union_id
 
 
@@ -53,11 +56,58 @@ async def _test_dedups_within_channel():
         return False
 
 
-async def _test_covers_every_channel():
+async def _test_higher_priority_wins():
     try:
-        union_id = await _bind("split", ("UPUSHA", 1), ("UPUSHB", 2))
+        union_id = await _bind("priority-win", ("UPUSHA", 1), ("UPUSHB", 1), priority={"UPUSHB": 10})
         calls = await _push(union_id, Plain("x"))
-        return sorted(c[0].target_id for c in calls) == ["UPUSHA|Group|split", "UPUSHB|Group|split"]
+        session = calls[0][0]
+        return session.target_id == "UPUSHB|Group|priority-win" and session.next_hops == ["UPUSHA|Group|priority-win"]
+
+    except Exception:
+        return False
+
+
+async def _test_equal_priority_keeps_binding_order():
+    try:
+        # 先绑定的 UPUSHB 场景 ID 在字典序上更大，同分时仍应先发送。
+        union_id = await _bind("priority-tie", ("UPUSHB", 1), ("UPUSHA", 1))
+        # 绑定时间由时钟写入，粗粒度时钟上两行会落在同一微秒；按绑定顺序显式落值。
+        base = datetime(2024, 1, 1, tzinfo=UTC)
+        for index, target in enumerate(("UPUSHB|Group|priority-tie", "UPUSHA|Group|priority-tie")):
+            await TargetUnionBind.filter(target_id=target).update(bound_at=base + timedelta(seconds=index))
+        calls = await _push(union_id, Plain("x"))
+        return calls[0][0].target_id == "UPUSHB|Group|priority-tie"
+
+    except Exception:
+        return False
+
+
+async def _test_offline_priority_falls_back():
+    try:
+        union_id = await _bind("priority-offline", ("UPUSHA", 1), ("UPUSHB", 1), priority={"UPUSHB": 10})
+        alive = {"UPUSHA": {"target_prefix_list": ["UPUSHA"]}}
+        calls = await _push(union_id, Plain("x"), alive=alive)
+        return len(calls) == 1 and calls[0][0].target_id == "UPUSHA|Group|priority-offline"
+
+    except Exception:
+        return False
+
+
+async def _test_three_hops_follow_priority():
+    try:
+        union_id = await _bind(
+            "priority-hops",
+            ("UPUSHA", 1),
+            ("UPUSHB", 1),
+            ("UPUSHC", 1),
+            priority={"UPUSHB": 5, "UPUSHC": 10},
+        )
+        calls = await _push(union_id, Plain("x"))
+        session = calls[0][0]
+        return session.target_id == "UPUSHC|Group|priority-hops" and session.next_hops == [
+            "UPUSHB|Group|priority-hops",
+            "UPUSHA|Group|priority-hops",
+        ]
 
     except Exception:
         return False
@@ -124,6 +174,7 @@ async def _test_report_targets_dedup():
             sent.append(target.target_id)
 
         with (
+            patch("core.smtp.email_report_enabled", return_value=False),
             patch("modules.core.hooks.tos._report_targets", return_value=targets),
             patch.object(Alive, "get_alive", return_value=_ALIVE),
             patch.object(Bot, "send_direct_message", _record),
@@ -141,7 +192,10 @@ async def _test_report_targets_dedup():
 async def test_union_push(tester: Tester):
     """core.builtins.bot: 按消息通道去重的组内推送测试"""
     await tester.test(_test_dedups_within_channel, "同通道去重测试")
-    await tester.test(_test_covers_every_channel, "跨通道各推一次测试")
+    await tester.test(_test_higher_priority_wins, "高优先级抢占队首测试")
+    await tester.test(_test_equal_priority_keeps_binding_order, "同优先级按绑定顺序选队首测试")
+    await tester.test(_test_offline_priority_falls_back, "高优先级掉线时顺延测试")
+    await tester.test(_test_three_hops_follow_priority, "多候选回退顺序按优先级排列测试")
     await tester.test(_test_skips_offline_channel, "掉线通道跳过测试")
     await tester.test(_test_message_factory_receives_session, "消息工厂取到队首测试")
     await tester.test(_test_message_factory_may_skip, "消息工厂跳过发送测试")

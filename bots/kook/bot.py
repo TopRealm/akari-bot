@@ -14,7 +14,7 @@ from core.builtins.message.internal import Plain, Image, Audio, Video
 from core.builtins.session.info import SessionInfo
 from core.builtins.utils import command_prefix
 from core.client.init import client_init
-from core.config.base import CoreConfig
+from core.config.core import CoreConfig
 
 Bot.register_bot(client_name=client_name)
 
@@ -177,6 +177,7 @@ async def joined_guild(b: khlBot, event: Event):
         return
 
     sender_id = f"{sender_prefix}|{member_id}"
+    await b.client.fetch_me()
     if member_id == b.client.me.id or sender_id in ignored_sender:
         return
 
@@ -197,6 +198,7 @@ async def exited_guild(b: khlBot, event: Event):
         return
 
     sender_id = f"{sender_prefix}|{member_id}"
+    await b.client.fetch_me()
     if member_id == b.client.me.id or sender_id in ignored_sender:
         return
 

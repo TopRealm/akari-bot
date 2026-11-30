@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, UTC
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Coroutine, Match, NoReturn, cast
+from typing import Any, Callable, Coroutine, Match, NoReturn, cast
 
 from akari_bot_i18n.i18n import Locale, safe_strftime
 from attrs import define, field
@@ -13,21 +15,20 @@ from deprecated import deprecated
 
 from core.builtins.filter import filter_badwords
 from core.builtins.message.chain import MessageChain, get_message_chain, Chainable, MessageNodes
-from core.builtins.message.internal import Button, ButtonFrame, I18NContext, PlainElement
+from core.builtins.message.internal import Button, CardElement, I18NContext, I18NContextElement, PlainElement
 from core.builtins.session.info import SessionInfo, FetchedSessionInfo
 from core.builtins.session.bot_state import BotState
 from core.builtins.session.lock import ExecutionLockList, ExecutionState
 from core.builtins.session.tasks import SessionTaskManager
 from core.builtins.types import MessageElement
 from core.builtins.utils import confirm_command
-from core.config.base import BaseConfig, CoreConfig
+from core.config import BaseConfig, CoreConfig
 from core.constants import SessionContextUnavailable, SessionFinished, WaitCancelException
 from core.exports import add_export
 from core.logger import Logger
-from core.utils.button import bind_callback_reply_ids, build_button_rows, public_button_reply_ids
+from core.utils.button import bind_callback_reply_ids, public_button_reply_ids
 from core.utils.func import is_int
 from core.utils.media import compress_media_chain
-from core.utils.random import Random
 
 from core.queue.contracts import PlatformAPI
 from core.queue.errors import RpcRemoteError
@@ -39,7 +40,28 @@ quick_confirm = CoreConfig.quick_confirm
 
 def _is_confirmation_message(msg: MessageSession) -> bool:
     value = msg.as_display(text_only=True).strip()
-    return value in confirm_command
+    return value in confirm_command or value == "no"
+
+
+def _is_remote_context_unavailable(exc: RpcRemoteError) -> bool:
+    """平台进程报告会话上下文已不可用。"""
+    if exc.remote_type == SessionContextUnavailable.__name__:
+        return True
+    return exc.remote_type == ValueError.__name__ and str(exc) == "Session not found in context"
+
+
+def normalize_confirm_token(session_info: SessionInfo, confirm_token: str | I18NContextElement) -> str:
+    """把严格确认的口令归一为待比对文本，I18N 模板按会话语言解析其占位符。"""
+    if isinstance(confirm_token, I18NContextElement):
+        return session_info.locale.t(confirm_token.key, **confirm_token.kwargs).strip()
+    return confirm_token.strip()
+
+
+def _is_confirm_token(token: str) -> Callable[[MessageSession], bool]:
+    def matcher(msg: MessageSession) -> bool:
+        return msg.as_display(text_only=True).strip() == token
+
+    return matcher
 
 
 def confirm_prompt_key(session_info: SessionInfo) -> str:
@@ -67,6 +89,10 @@ def _filter_message_chain_badwords(
     for element in chain.values:
         if isinstance(element, PlainElement):
             element.text = session_info.locale.t_str(filter_badwords(element.text))
+        elif isinstance(element, CardElement):
+            for attribute in ("title", "description"):
+                if text := getattr(element, attribute):
+                    setattr(element, attribute, session_info.locale.t_str(filter_badwords(text)))
     return chain
 
 
@@ -111,6 +137,10 @@ class MessageSession:
     # 释放等待结果所持有的平台 context。
     _execution_state: ExecutionState = field(factory=ExecutionState, repr=False, eq=False)
     _execution_state_owner: bool = field(default=True, repr=False, eq=False)
+    # 当前会话在这次 parser 执行中获得过的 lease token。等待结果会话与根命令
+    # 共享 ExecutionState，必须凭 token 区分“自己取得的租约”和“共享状态里
+    # 属于其它会话的租约”，否则会把别人的锁当成自己的释放掉。
+    _execution_lock_token: str | None = field(default=None, repr=False, eq=False)
 
     def _share_execution_state(self, result: "MessageSession") -> None:
         result._execution_state = ExecutionLockList.state(self)
@@ -265,6 +295,14 @@ class MessageSession:
             )
         except (asyncio.CancelledError, SystemExit, KeyboardInterrupt):
             SessionTaskManager.remove_callback(callback_handle)
+            raise
+        except RpcRemoteError as exc:
+            SessionTaskManager.remove_callback(callback_handle)
+            await dispatch_outgoing_result(self, outgoing_payload, ok=False)
+            if _is_remote_context_unavailable(exc):
+                # 会话上下文已不可用：让调用方按可恢复的会话失效处理，而不是把
+                # 跨进程错误原样漏到模块层。
+                raise SessionContextUnavailable(str(exc)) from exc
             raise
         except BaseException:
             SessionTaskManager.remove_callback(callback_handle)
@@ -504,14 +542,16 @@ class MessageSession:
         operation = PlatformAPI.unrestrict_member if wait else PlatformAPI.unrestrict_member.submit
         return await operation(self.session_info, user_id)
 
-    async def kick_member(self, user_id: str | list[str], reason: str | None = None):
+    async def kick_member(self, user_id: str | list[str], reason: str | None = None, wait: bool = False):
         """
         用于踢出成员，可能需要该场景的管理员权限。
 
         :param user_id: 用户 ID 或 ID 列表
         :param reason: 踢出原因（可选）
+        :param wait: 是否等待平台返回执行结果
         """
-        await PlatformAPI.kick_member.submit(self.session_info, user_id, reason)
+        operation = PlatformAPI.kick_member if wait else PlatformAPI.kick_member.submit
+        return await operation(self.session_info, user_id, reason)
 
     async def ban_member(self, user_id: str | list[str], reason: str | None = None):
         """
@@ -579,12 +619,13 @@ class MessageSession:
         """
         return await PlatformAPI.remove_reaction(self.session_info, self.session_info.message_id, emoji)
 
-    async def check_native_permission(self) -> bool:
+    async def check_native_permission(self, user_id: str | None = None) -> bool:
         """用于检查消息用户原本在聊天平台中是否具有管理员权限。
 
+        :param user_id: 指定成员的平台 ID，留空则检查发话者本人
         :return: 如果用户是平台管理员返回 True，否则返回 False
         """
-        return await PlatformAPI.check_native_permission(self.session_info)
+        return await PlatformAPI.check_native_permission(self.session_info, user_id=user_id)
 
     async def check_bot_state(self) -> BotState:
         """Return the bot's context membership and native permission state."""
@@ -599,9 +640,7 @@ class MessageSession:
         try:
             await PlatformAPI.hold_context(self.session_info)
         except RpcRemoteError as exc:
-            if exc.remote_type == SessionContextUnavailable.__name__ or (
-                exc.remote_type == ValueError.__name__ and str(exc) == "Session not found in context"
-            ):
+            if _is_remote_context_unavailable(exc):
                 raise SessionContextUnavailable(str(exc)) from exc
             raise
 
@@ -612,10 +651,29 @@ class MessageSession:
     async def start_typing(self):
         """用于在会话中开始输入状态。"""
         await PlatformAPI.start_typing(self.session_info)
+        ExecutionLockList.state(self).typing_owner = self
 
     async def end_typing(self):
         """用于结束会话中的输入状态。"""
-        await PlatformAPI.end_typing(self.session_info)
+        state = ExecutionLockList.state(self)
+        owner = state.typing_owner or self
+        state.typing_owner = None
+        await PlatformAPI.end_typing(owner.session_info)
+
+    @asynccontextmanager
+    async def _typing_paused(self) -> AsyncIterator[None]:
+        # 恢复时须沿用最初展示提示的会话；等待取得的回复会话没有对应的平台提示。
+        owner = ExecutionLockList.state(self).typing_owner
+        if owner is not None:
+            await owner.end_typing()
+        try:
+            yield
+        finally:
+            if owner is not None:
+                try:
+                    await owner.start_typing()
+                except Exception:
+                    Logger.exception("Failed to restore the typing prompt after waiting.")
 
     async def _add_confirm_reaction(self, message_id: str | list[str]):
         if self.session_info.support_reaction:
@@ -636,6 +694,7 @@ class MessageSession:
         no_confirm_action: bool = True,
         release_execution_lock: bool = True,
         consume_any_message: bool = False,
+        confirm_token: str | I18NContextElement | None = None,
     ) -> bool:
         """一次性模板，用于等待触发对象确认。
 
@@ -648,58 +707,73 @@ class MessageSession:
         :param release_execution_lock: 等待期间是否释放执行锁。Union 合并在建立
                                        双方 barrier 后须保持锁，避免冲突选择期间重新并发。
         :param consume_any_message: 是否将下一条任意消息作为否定结果消费，而不是仅消费确认词。
+        :param confirm_token: 要求完整回复的口令，不为 None 时启用严格确认模式。
         :return: 若对象发送确认指令返回 True，反之返回 False
 
         :raises WaitCancelException: 如果超时或用户未确认
         """
-        if CoreConfig.no_confirm:
+        strict_mode = confirm_token is not None
+        if CoreConfig.no_confirm and not strict_mode:
             return no_confirm_action
-        released_lease = ExecutionLockList.remove(self) if release_execution_lock else False
-        await self.end_typing()
-        if message_chain:
-            chain = get_message_chain(self.session_info, message_chain)
-        else:
-            chain = MessageChain.assign(I18NContext("core.message.confirm"))
-        # 合并转发消息无从追加提示行，此时略过
-        if append_instruction and isinstance(chain, MessageChain):
-            chain.append(I18NContext(confirm_prompt_key(self.session_info)))
-        if self.session_info.support_button and isinstance(chain, MessageChain):
-            chain.append(Button(self.session_info.locale.t("message.button.yes"), "confirm_yes"))
-            chain.append(Button(self.session_info.locale.t("message.button.no"), "confirm_no"))
-        send = None
-        flag = asyncio.Event()
-        SessionTaskManager.add_task(
-            self,
-            flag,
-            timeout=timeout,
-            task_type="wait",
-            matcher=None if consume_any_message else _is_confirmation_message,
-        )
-        task_info = None
-        try:
-            # 等待任务须在跨进程发送提示前登记；平台可能已展示消息并收到用户操作，
-            # 而发送 action 的结果尚未回到 Server。
-            send = await self.send_message(chain, quote)
-            # 添加表情反应需要跨进程网络往返；等待任务必须先登记，否则用户在此期间
-            # 发送文本确认或点击按钮会被当作普通消息处理并永久丢失。
-            if quick_confirm:
-                await self._add_confirm_reaction(send.message_id)
-            await asyncio.wait_for(flag.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            if send and delete:
-                await send.delete()
-            raise WaitCancelException
-        finally:
-            task_info = SessionTaskManager.remove_task(self)
-        result = task_info.get("result") if task_info else None
-        if result:
-            if send and delete:
-                await send.delete()
-            confirmed = result.as_display(text_only=True) in confirm_command
-            if released_lease and not await ExecutionLockList.acquire(self, wait=True):
+        released_lease = ExecutionLockList.release(self) if release_execution_lock else False
+        async with self._typing_paused():
+            if message_chain:
+                chain = get_message_chain(self.session_info, message_chain)
+            else:
+                chain = MessageChain.assign(I18NContext("core.message.confirm"))
+            token = normalize_confirm_token(self.session_info, confirm_token) if strict_mode else None
+            # 合并转发消息无从追加提示行，此时略过
+            if isinstance(chain, MessageChain):
+                if strict_mode:
+                    chain.append(I18NContext("message.wait.confirm.prompt.strict", token=token))
+                elif append_instruction:
+                    chain.append(I18NContext(confirm_prompt_key(self.session_info)))
+
+            if (
+                not strict_mode
+                and self.session_info.support_button
+                and isinstance(chain, MessageChain)
+                and quick_confirm
+            ):
+                chain.append(Button(self.session_info.locale.t("message.button.yes"), "confirm_yes"))
+                chain.append(Button(self.session_info.locale.t("message.button.no"), "confirm_no"))
+
+            if strict_mode:
+                matcher = _is_confirm_token(token)
+            else:
+                matcher = None if consume_any_message else _is_confirmation_message
+            send = None
+            flag = asyncio.Event()
+            SessionTaskManager.add_task(
+                self,
+                flag,
+                timeout=timeout,
+                task_type="wait",
+                matcher=matcher,
+            )
+            try:
+                # 等待任务须在跨进程发送提示前登记；平台可能已展示消息并收到用户操作，
+                # 而发送 action 的结果尚未回到 Server。
+                send = await self.send_message(chain, quote)
+                if quick_confirm and not strict_mode and not self.session_info.support_button:
+                    await self._add_confirm_reaction(send.message_id)
+                await asyncio.wait_for(flag.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                if send and delete:
+                    await send.delete()
                 raise WaitCancelException
-            return confirmed
-        raise WaitCancelException
+            finally:
+                task_info = SessionTaskManager.remove_task(self)
+            result = task_info.get("result") if task_info else None
+            if result:
+                if send and delete:
+                    await send.delete()
+                # 严格确认的匹配器已限定为完全等于口令，命中即通过
+                confirmed = True if strict_mode else result.as_display(text_only=True) in confirm_command
+                if released_lease and not await ExecutionLockList.acquire(self, wait=True):
+                    raise WaitCancelException
+                return confirmed
+            raise WaitCancelException
 
     async def wait_next_message(
         self,
@@ -708,7 +782,6 @@ class MessageSession:
         delete: bool = False,
         timeout: float | None = 120,
         append_instruction: bool = True,
-        possibly_choices: list[dict[str, str]] | None = None,
     ) -> MessageSession:
         """一次性模板，用于等待对象的下一条消息。
 
@@ -717,79 +790,38 @@ class MessageSession:
         :param delete: 是否在触发后删除消息（默认为 False）
         :param timeout: 超时时间（秒），默认为 120 秒
         :param append_instruction: 是否在发送的消息中附加提示（默认为 True）
-        :param possibly_choices: 可能的选项，用于可能的扩展按钮提示。
         :return: 用户下一条消息的 MessageSession 对象
 
         :raises WaitCancelException: 如果超时或出错
         """
         send = None
-        released_lease = ExecutionLockList.remove(self)
-        await self.end_typing()
-        flag = asyncio.Event()
-        SessionTaskManager.add_task(self, flag, timeout=timeout, task_type="wait_next", allow_fallthrough=True)
-        task_info = None
-        try:
-            if message_chain:
-                chain = get_message_chain(self.session_info, message_chain)
-                # 合并转发消息无从追加提示行，此时略过
-                if append_instruction and isinstance(chain, MessageChain):
-                    chain.append(I18NContext("message.wait.next_message.prompt"))
-                if possibly_choices and self.session_info.support_button and isinstance(chain, MessageChain):
-                    chain.append(ButtonFrame(build_button_rows(possibly_choices)))
-                send = await self.send_message(chain, quote)
-            await asyncio.wait_for(flag.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
+        released_lease = ExecutionLockList.release(self)
+        async with self._typing_paused():
+            flag = asyncio.Event()
+            SessionTaskManager.add_task(self, flag, timeout=timeout, task_type="wait_next", allow_fallthrough=True)
+            task_info = None
+            try:
+                if message_chain:
+                    chain = get_message_chain(self.session_info, message_chain)
+                    # 合并转发消息无从追加提示行，此时略过
+                    if append_instruction and isinstance(chain, MessageChain):
+                        chain.append(I18NContext("message.wait.next_message.prompt"))
+                    send = await self.send_message(chain, quote)
+                await asyncio.wait_for(flag.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                if send and delete:
+                    await send.delete()
+                raise WaitCancelException
+            finally:
+                task_info = SessionTaskManager.remove_task(self)
+            result = task_info.get("result") if task_info else None
             if send and delete:
                 await send.delete()
+            if result:
+                if released_lease and not await ExecutionLockList.acquire(self, wait=True):
+                    raise WaitCancelException
+                return result
             raise WaitCancelException
-        finally:
-            task_info = SessionTaskManager.remove_task(self)
-        result = task_info.get("result") if task_info else None
-        if send and delete:
-            await send.delete()
-        if result:
-            if released_lease and not await ExecutionLockList.acquire(self, wait=True):
-                raise WaitCancelException
-            return result
-        raise WaitCancelException
-
-    async def verify_user(
-        self,
-        message_chain: Chainable | None = None,
-        timeout: float | None = 120,
-        delete: bool = True,
-    ) -> bool:
-        """验证当前操作是否由用户完成。
-
-        :param message_chain: 需要发送的提示消息，可不填
-        :param timeout: 等待用户操作的超时时间（秒），默认为 120 秒。
-        :param delete: 验证完成或超时后是否删除提示消息，默认为 True。
-        :return: 用户选择或发送的数字与目标数字一致时返回 True，否则返回 False。
-        :raises WaitCancelException: 如果等待超时或未取得用户输入。
-        """
-        choices = Random.sample(range(1, 101), 3)
-        answer = Random.choice(choices)
-        prompt_key = (
-            "message.user_verification.prompt.button"
-            if self.session_info.support_button
-            else "message.user_verification.prompt.text"
-        )
-        possibly_choices = (
-            [{str(choice): str(choice) for choice in choices}] if self.session_info.support_button else None
-        )
-        s = message_chain
-        if message_chain is None:
-            s = MessageChain.assign(I18NContext(prompt_key, number=answer))
-        else:
-            s += I18NContext(prompt_key, number=answer)
-        result = await self.wait_next_message(
-            s,
-            delete=delete,
-            timeout=timeout,
-            append_instruction=False,
-            possibly_choices=possibly_choices,
-        )
-        return result.as_display(text_only=True).strip() == str(answer)
 
     async def wait_anyone(
         self,
@@ -809,36 +841,36 @@ class MessageSession:
         :raises WaitCancelException: 如果超时或出错
         """
         send = None
-        released_lease = ExecutionLockList.remove(self)
-        await self.end_typing()
-        flag = asyncio.Event()
-        SessionTaskManager.add_task(
-            self,
-            flag,
-            all_=True,
-            timeout=timeout,
-            task_type="wait_anyone",
-            allow_fallthrough=True,
-        )
-        task_info = None
-        try:
-            if message_chain:
-                chain = get_message_chain(self.session_info, message_chain)
-                send = await self.send_message(chain, quote)
-            await asyncio.wait_for(flag.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            if send and delete:
-                await send.delete()
-            raise WaitCancelException
-        finally:
-            task_info = SessionTaskManager.remove_task(self, all_=True)
-        if task_info and "result" in task_info:
-            if send and delete:
-                await send.delete()
-            if released_lease and not await ExecutionLockList.acquire(self, wait=True):
+        released_lease = ExecutionLockList.release(self)
+        async with self._typing_paused():
+            flag = asyncio.Event()
+            SessionTaskManager.add_task(
+                self,
+                flag,
+                all_=True,
+                timeout=timeout,
+                task_type="wait_anyone",
+                allow_fallthrough=True,
+            )
+            task_info = None
+            try:
+                if message_chain:
+                    chain = get_message_chain(self.session_info, message_chain)
+                    send = await self.send_message(chain, quote)
+                await asyncio.wait_for(flag.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                if send and delete:
+                    await send.delete()
                 raise WaitCancelException
-            return task_info["result"]
-        raise WaitCancelException
+            finally:
+                task_info = SessionTaskManager.remove_task(self, all_=True)
+            if task_info and "result" in task_info:
+                if send and delete:
+                    await send.delete()
+                if released_lease and not await ExecutionLockList.acquire(self, wait=True):
+                    raise WaitCancelException
+                return task_info["result"]
+            raise WaitCancelException
 
     async def wait_reply(
         self,
@@ -869,37 +901,37 @@ class MessageSession:
                 return await self.wait_anyone(chain, False, delete, timeout)
             return await self.wait_next_message(chain, False, delete, timeout, False)
 
-        released_lease = ExecutionLockList.remove(self)
-        await self.end_typing()
-        chain = get_message_chain(self.session_info, message_chain)
-        if append_instruction and isinstance(chain, MessageChain):
-            chain.append(I18NContext("message.wait.reply.prompt"))
-        send = None
-        flag = asyncio.Event()
-        SessionTaskManager.add_task(self, flag, all_=all_, reply_pending=True, timeout=timeout)
-        try:
-            async with asyncio.timeout(timeout):
-                send = await self.send_message(chain, quote)
-                if not send.message_id or not SessionTaskManager.set_task_reply(self, send.message_id, all_=all_):
+        released_lease = ExecutionLockList.release(self)
+        async with self._typing_paused():
+            chain = get_message_chain(self.session_info, message_chain)
+            if append_instruction and isinstance(chain, MessageChain):
+                chain.append(I18NContext("message.wait.reply.prompt"))
+            send = None
+            flag = asyncio.Event()
+            SessionTaskManager.add_task(self, flag, all_=all_, reply_pending=True, timeout=timeout)
+            try:
+                async with asyncio.timeout(timeout):
+                    send = await self.send_message(chain, quote)
+                    if not send.message_id or not SessionTaskManager.set_task_reply(self, send.message_id, all_=all_):
+                        raise WaitCancelException
+                    await flag.wait()
+            except TimeoutError:
+                pass
+            finally:
+                task_info = SessionTaskManager.remove_task(self, all_=all_)
+                if send and delete:
+                    try:
+                        await send.delete()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        Logger.exception("Failed to delete a wait_reply prompt.")
+            result = task_info.get("result") if task_info else None
+            if result:
+                if released_lease and not await ExecutionLockList.acquire(self, wait=True):
                     raise WaitCancelException
-                await flag.wait()
-        except TimeoutError:
-            pass
-        finally:
-            task_info = SessionTaskManager.remove_task(self, all_=all_)
-            if send and delete:
-                try:
-                    await send.delete()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    Logger.exception("Failed to delete a wait_reply prompt.")
-        result = task_info.get("result") if task_info else None
-        if result:
-            if released_lease and not await ExecutionLockList.acquire(self, wait=True):
-                raise WaitCancelException
-            return result
-        raise WaitCancelException
+                return result
+            raise WaitCancelException
 
     async def sleep(self, s: float):
         """
@@ -907,7 +939,7 @@ class MessageSession:
 
         :param s: 暂停时长（秒）
         """
-        released_lease = ExecutionLockList.remove(self)
+        released_lease = ExecutionLockList.release(self)
         await asyncio.sleep(s)
         if released_lease and not await ExecutionLockList.acquire(self, wait=True):
             raise WaitCancelException
@@ -947,7 +979,6 @@ class MessageSession:
 
     waitConfirm = wait_confirm
     waitNextMessage = wait_next_message
-    verifyUser = verify_user
     waitReply = wait_reply
     waitAnyone = wait_anyone
     checkPermission = check_permission
@@ -989,13 +1020,11 @@ class MessageSession:
                 ftime_template.append(self.session_info.locale.t("time.time.format"))
             else:
                 ftime_template.append(self.session_info.locale.t("time.time.nosec.format"))
+        tz_label = self.session_info.display_tz_label
         if timezone:
-            if self.session_info._tz_offset == "+0":
-                ftime_template.append("(UTC)")
-            else:
-                ftime_template.append(f"(UTC{self.session_info._tz_offset})")
+            ftime_template.append("(UTC)" if tz_label == "+0" else f"(UTC{tz_label})")
         return safe_strftime(
-            datetime.fromtimestamp(timestamp, UTC) + self.session_info.timezone_offset,
+            datetime.fromtimestamp(timestamp, UTC).astimezone(self.session_info.display_tz),
             " ".join(ftime_template),
         )
 

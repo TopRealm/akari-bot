@@ -5,9 +5,12 @@ from core.builtins.message.elements import ActionTextElement
 from core.builtins.message.internal import ActionText, ButtonFrame, I18NContext, Plain
 from core.builtins.utils import command_prefix
 from core.component import module
-from core.config.base import CoreConfig
+from core.config.core import CoreConfig
 from core.i18n import Locale
+from core.loader import ModulesManager
 from core.utils.button import arrange_buttons
+from core.utils.cooldown import COMMAND_COOLDOWNS_KEY
+from core.utils.timezone import format_offset, parse_offset
 
 setup = module(
     "setup",
@@ -24,26 +27,6 @@ setup = module(
 )
 
 
-@setup.command("typing {{I18N:core.help.setup.typing}}")
-async def _(msg: Bot.MessageSession):
-    if not msg.session_info.sender_union_info.sender_data.get("typing_prompt", True):
-        await msg.session_info.sender_union_info.edit_sender_data("typing_prompt", True)
-        await msg.finish(I18NContext("core.message.setup.typing.enable"))
-    else:
-        await msg.session_info.sender_union_info.edit_sender_data("typing_prompt", False)
-        await msg.finish(I18NContext("core.message.setup.typing.disable"))
-
-
-@setup.command("check {{I18N:core.help.setup.check}}")
-async def _(msg: Bot.MessageSession):
-    if not msg.session_info.sender_union_info.sender_data.get("typo_check", True):
-        await msg.session_info.sender_union_info.edit_sender_data("typo_check", True)
-        await msg.finish(I18NContext("core.message.setup.check.enable"))
-    else:
-        await msg.session_info.sender_union_info.edit_sender_data("typo_check", False)
-        await msg.finish(I18NContext("core.message.setup.check.disable"))
-
-
 @setup.command("sign {{I18N:core.help.setup.sign}}", required_admin=True, load=CoreConfig.enable_petal)
 async def _(msg: Bot.MessageSession):
     if not msg.session_info.target_union_info.target_data.get("petal_sign", True):
@@ -54,26 +37,66 @@ async def _(msg: Bot.MessageSession):
         await msg.finish(I18NContext("core.message.setup.sign.disable"))
 
 
-@setup.command("timeoffset <offset> {{I18N:core.help.setup.timeoffset}}", required_admin=True)
-async def _(msg: Bot.MessageSession, offset: str):
+@setup.command("emote {{I18N:core.help.setup.emote}}", required_admin=True, load=CoreConfig.use_emote)
+async def _(msg: Bot.MessageSession):
+    enabled = msg.session_info.emote_enabled
+    await msg.session_info.target_union_info.edit_target_data("use_emote", not enabled)
+    await msg.finish(
+        I18NContext("core.message.setup.emote.enable" if not enabled else "core.message.setup.emote.disable")
+    )
+
+
+@setup.command(
+    "cooldown [<option>] [-m <module>] {{I18N:core.help.setup.cooldown}}",
+    options_desc={"-m": "{I18N:core.help.setup.cooldown.option.m}"},
+    required_admin=True,
+)
+async def _(msg: Bot.MessageSession, option: str | None = None, module: str | None = None):
+    target_union_info = msg.session_info.target_union_info
+    action = option.lower() if option is not None else None
+    if action is None:
+        await msg.finish(I18NContext("core.message.setup.cooldown.missing"))
+
+    module_name = None
+    if module is not None:
+        module_names = ModulesManager.get_module_and_alias_first_words(module)
+        if not module_names:
+            await msg.finish(I18NContext("core.message.setup.cooldown.command.not_found", module=module))
+        module_name = module_names[0]
+
+    existing = target_union_info.target_data.get(COMMAND_COOLDOWNS_KEY)
+    overrides = dict(existing) if isinstance(existing, dict) else {}
+
+    if action == "off":
+        if module_name is None:
+            await target_union_info.edit_target_data("cooldown_time", 0)
+            await msg.finish(I18NContext("core.message.setup.cooldown.off"))
+        overrides[module_name] = 0
+        await target_union_info.edit_target_data(COMMAND_COOLDOWNS_KEY, overrides)
+        await msg.finish(I18NContext("core.message.setup.cooldown.command.disable", module=module_name))
+
+    if action == "reset":
+        if module_name is None:
+            await target_union_info.edit_target_data(COMMAND_COOLDOWNS_KEY, None)
+            await msg.finish(I18NContext("core.message.setup.cooldown.command.reset_all"))
+        overrides.pop(module_name, None)
+        await target_union_info.edit_target_data(COMMAND_COOLDOWNS_KEY, overrides or None)
+        await msg.finish(I18NContext("core.message.setup.cooldown.command.reset", module=module_name))
+
     try:
-        tstr_split = [int(part) for part in offset.split(":")]
-        hour = tstr_split[0]
-        minute = tstr_split[1] if len(tstr_split) > 1 else 0
-        if hour > 12 or minute >= 60:
-            raise ValueError
-        offset = f"{hour:+}" if minute == 0 else f"{hour:+}:{abs(minute):02d}"
+        second = int(action)
     except ValueError:
-        await msg.finish(I18NContext("core.message.setup.timeoffset.invalid"))
-    await msg.session_info.target_union_info.edit_target_data("timezone_offset", offset)
-    await msg.finish(I18NContext("core.message.setup.timeoffset.success", offset="" if offset == "+0" else offset))
+        await msg.finish(I18NContext("core.message.setup.cooldown.invalid"))
+    if second <= 0:
+        await msg.finish(I18NContext("core.message.setup.cooldown.invalid"))
 
+    if module_name is None:
+        await target_union_info.edit_target_data("cooldown_time", second)
+        await msg.finish(I18NContext("core.message.setup.cooldown.success", time=second))
 
-@setup.command("cooldown <second> {{I18N:core.help.setup.cooldown}}", required_admin=True)
-async def _(msg: Bot.MessageSession, second: int):
-    second = 0 if second < 0 else second
-    await msg.session_info.target_union_info.edit_target_data("cooldown_time", second)
-    await msg.finish(I18NContext("core.message.setup.cooldown.success", time=second))
+    overrides[module_name] = second
+    await target_union_info.edit_target_data(COMMAND_COOLDOWNS_KEY, overrides)
+    await msg.finish(I18NContext("core.message.setup.cooldown.command.success", module=module_name, time=second))
 
 
 @setup.command("invalid-module-prompt {{I18N:core.help.setup.invalid-module-prompt}}", required_admin=True)
@@ -84,6 +107,23 @@ async def _(msg: Bot.MessageSession):
     else:
         await msg.session_info.target_union_info.edit_target_data("invalid_module_prompt", False)
         await msg.finish(I18NContext("core.message.setup.invalid-module-prompt.disable"))
+
+
+@setup.command("timeoffset <offset> {{I18N:core.help.setup.timeoffset}}", required_admin=True)
+async def _(msg: Bot.MessageSession, offset: str):
+    if offset.strip().lower() == "reset":
+        await msg.session_info.target_union_info.edit_target_data("timezone_offset", None)
+        msg.session_info._tz_offset = None
+        msg.session_info.timezone_offset = None
+        await msg.finish(I18NContext("core.message.setup.timeoffset.reset"))
+    parsed = parse_offset(offset)
+    if parsed is None:
+        await msg.finish(I18NContext("core.message.setup.timeoffset.invalid"))
+    value = format_offset(parsed)
+    await msg.session_info.target_union_info.edit_target_data("timezone_offset", value)
+    msg.session_info._tz_offset = value
+    msg.session_info.timezone_offset = parsed
+    await msg.finish(I18NContext("core.message.setup.timeoffset.success", offset="" if value == "+0" else value))
 
 
 # 不加 available_for：框架只能按平台名过滤命令，无法按会话特性过滤。若改用平台名，
@@ -99,6 +139,52 @@ async def _(msg: Bot.MessageSession):
     else:
         await msg.session_info.sender_union_info.edit_sender_data("use_markdown", False)
         await msg.finish(I18NContext("core.message.setup.markdown.disable"))
+
+
+@setup.command("check {{I18N:core.help.setup.check}}")
+async def _(msg: Bot.MessageSession):
+    if not msg.session_info.sender_union_info.sender_data.get("typo_check", True):
+        await msg.session_info.sender_union_info.edit_sender_data("typo_check", True)
+        await msg.finish(I18NContext("core.message.setup.check.enable"))
+    else:
+        await msg.session_info.sender_union_info.edit_sender_data("typo_check", False)
+        await msg.finish(I18NContext("core.message.setup.check.disable"))
+
+
+@setup.command("dark {{I18N:core.help.setup.dark}}")
+async def _(msg: Bot.MessageSession):
+    if msg.session_info.dark_mode:
+        await msg.session_info.sender_union_info.edit_sender_data("dark_mode", False)
+        await msg.finish(I18NContext("core.message.setup.dark.disable"))
+    await msg.session_info.sender_union_info.edit_sender_data("dark_mode", True)
+    await msg.finish(I18NContext("core.message.setup.dark.enable"))
+
+
+@setup.command("timezone <offset> {{I18N:core.help.setup.timezone}}")
+async def _(msg: Bot.MessageSession, offset: str):
+    if offset.strip().lower() == "reset":
+        await msg.session_info.sender_union_info.edit_sender_data("timezone_offset", None)
+        msg.session_info._display_tz_offset = None
+        msg.session_info.display_timezone_offset = None
+        await msg.finish(I18NContext("core.message.setup.timezone.reset"))
+    parsed = parse_offset(offset)
+    if parsed is None:
+        await msg.finish(I18NContext("core.message.setup.timezone.invalid"))
+    value = format_offset(parsed)
+    await msg.session_info.sender_union_info.edit_sender_data("timezone_offset", value)
+    msg.session_info._display_tz_offset = value
+    msg.session_info.display_timezone_offset = parsed
+    await msg.finish(I18NContext("core.message.setup.timezone.success", offset="" if value == "+0" else value))
+
+
+@setup.command("typing {{I18N:core.help.setup.typing}}")
+async def _(msg: Bot.MessageSession):
+    if not msg.session_info.sender_union_info.sender_data.get("typing_prompt", True):
+        await msg.session_info.sender_union_info.edit_sender_data("typing_prompt", True)
+        await msg.finish(I18NContext("core.message.setup.typing.enable"))
+    else:
+        await msg.session_info.sender_union_info.edit_sender_data("typing_prompt", False)
+        await msg.finish(I18NContext("core.message.setup.typing.disable"))
 
 
 @define
@@ -131,8 +217,17 @@ def build_target_rows(msg: Bot.MessageSession) -> list[SettingRow]:
     target_data = target_union_info.target_data
     muted = bool(target_union_info.muted)
     prefixes = target_data.get("command_prefix") or []
-    tz_offset = msg.session_info._tz_offset
+    tz_offset = msg.session_info.tz_label
     cooldown = int(target_data.get("cooldown_time", 0))
+    if cooldown > 0:
+        cooldown_value = locale.t("core.message.setup.list.value.cooldown", time=cooldown)
+        cooldown_command = f"setup cooldown {cooldown}"
+    else:
+        cooldown_value = locale.t("core.message.setup.list.value.off")
+        cooldown_command = "setup cooldown off"
+    command_cooldowns = target_data.get(COMMAND_COOLDOWNS_KEY)
+    if isinstance(command_cooldowns, dict) and command_cooldowns:
+        cooldown_value += locale.t("core.message.setup.list.value.cooldown.overrides", count=len(command_cooldowns))
 
     rows = [
         SettingRow(
@@ -165,6 +260,16 @@ def build_target_rows(msg: Bot.MessageSession) -> list[SettingRow]:
             )
         )
 
+    if CoreConfig.use_emote:
+        rows.append(
+            _toggle_row(
+                locale,
+                "core.message.setup.list.item.emote",
+                msg.session_info.emote_enabled,
+                "setup emote",
+            )
+        )
+
     rows += [
         SettingRow(
             label=locale.t("core.message.setup.list.item.timeoffset"),
@@ -174,9 +279,9 @@ def build_target_rows(msg: Bot.MessageSession) -> list[SettingRow]:
         ),
         SettingRow(
             label=locale.t("core.message.setup.list.item.cooldown"),
-            value=locale.t("core.message.setup.list.value.cooldown", time=cooldown),
+            value=cooldown_value,
             action=locale.t("core.message.setup.list.action.modify"),
-            command=f"setup cooldown {cooldown}",
+            command=cooldown_command,
         ),
         _toggle_row(
             locale,
@@ -219,6 +324,23 @@ def build_sender_rows(msg: Bot.MessageSession) -> list[SettingRow]:
                 "setup markdown",
             ),
         )
+    display_tz = msg.session_info.display_tz_label
+    rows.append(
+        SettingRow(
+            label=locale.t("core.message.setup.list.item.timezone"),
+            value=locale.t("core.message.setup.list.value.timeoffset", offset="" if display_tz == "+0" else display_tz),
+            action=locale.t("core.message.setup.list.action.modify"),
+            command=f"setup timezone {display_tz}",
+        )
+    )
+    rows.append(
+        _toggle_row(
+            locale,
+            "core.message.setup.list.item.theme",
+            msg.session_info.dark_mode,
+            "setup dark",
+        ),
+    )
     return rows
 
 

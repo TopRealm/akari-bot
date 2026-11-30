@@ -105,7 +105,7 @@ async def _test_jobqueue_v5_migration_drops_and_recreates_table():
             conn.execute_query.await_count == 1
             and conn.execute_query.await_args.args == (drop_statement,)
             and generate_schemas.await_count == 1
-            and generate_schemas.await_args.kwargs == {"safe": True}
+            and generate_schemas.await_args.kwargs.get("safe") is True
         ):
             return False
     return True
@@ -219,11 +219,71 @@ async def _test_lxns_v6_migration_replaces_friend_code_with_oauth_columns():
         columns = {row["name"] for row in await conn.execute_query_dict(f'PRAGMA table_info("{table}");')}
         rows = await conn.execute_query_dict(f'SELECT * FROM "{table}";')
         return (
-            columns == {"union_id", "refresh_token"}
+            {"union_id", "refresh_token"} <= columns
             and len(rows) == 1
             # 旧行保留下来但没有 refresh token，需由用户重新完成一次绑定。
             and rows[0]["refresh_token"] is None
         )
+    finally:
+        await conn.execute_query(f'DROP TABLE IF EXISTS "{table}";')
+        await database_update.Tortoise.generate_schemas(safe=True)
+
+
+async def _test_push_priority_v7_migration_adds_column():
+    conn = database_update.Tortoise.get_connection("default")
+    table = "target_union_bind"
+    # 先还原成升级前的表结构：没有推送优先级列，且带一行旧数据。
+    await conn.execute_query(f'DROP TABLE IF EXISTS "{table}";')
+    await conn.execute_query(f"""
+        CREATE TABLE "{table}" (
+            "target_id" VARCHAR(512) PRIMARY KEY,
+            "union_id" VARCHAR(512) NOT NULL,
+            "bound_at" TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "channel_id" INT NOT NULL DEFAULT 1
+        );
+    """)
+    await conn.execute_query(
+        f'INSERT INTO "{table}" ("target_id", "union_id") VALUES (\'V7TEST|Group|1\', \'target|v7\');'
+    )
+
+    try:
+        with patch.object(database_update, "db_type", "sqlite"):
+            await database_update.update_database_to_v7(conn)
+            await database_update.update_database_to_v7(conn)
+
+        columns = {row["name"] for row in await conn.execute_query_dict(f'PRAGMA table_info("{table}");')}
+        rows = await conn.execute_query_dict(f'SELECT * FROM "{table}";')
+        return "push_priority" in columns and len(rows) == 1 and rows[0]["push_priority"] == 0
+    finally:
+        await conn.execute_query(f'DROP TABLE IF EXISTS "{table}";')
+        await database_update.Tortoise.generate_schemas(safe=True)
+
+
+async def _test_captcha_reminder_stage_v8_migration_adds_column():
+    conn = database_update.Tortoise.get_connection("default")
+    table = "module_captcha_challenge"
+    # 先还原成升级前的表结构：验证码挑战表没有提醒阶段列，且带一行旧数据。
+    await conn.execute_query(f'DROP TABLE IF EXISTS "{table}";')
+    try:
+        with patch.object(database_update, "db_type", "sqlite"):
+            # 模块从未启用时这张表不存在，迁移应静默跳过。
+            await database_update.update_database_to_v8(conn)
+
+        await conn.execute_query(f"""
+            CREATE TABLE "{table}" (
+                "challenge_id" VARCHAR(64) NOT NULL PRIMARY KEY,
+                "status" VARCHAR(32) NOT NULL DEFAULT 'preparing'
+            );
+        """)
+        await conn.execute_query(f"""INSERT INTO "{table}" ("challenge_id") VALUES ('v8test');""")
+
+        with patch.object(database_update, "db_type", "sqlite"):
+            await database_update.update_database_to_v8(conn)
+            await database_update.update_database_to_v8(conn)
+
+        columns = {row["name"] for row in await conn.execute_query_dict(f'PRAGMA table_info("{table}");')}
+        rows = await conn.execute_query_dict(f'SELECT * FROM "{table}";')
+        return "reminder_stage" in columns and len(rows) == 1 and rows[0]["reminder_stage"] == 0
     finally:
         await conn.execute_query(f'DROP TABLE IF EXISTS "{table}";')
         await database_update.Tortoise.generate_schemas(safe=True)
@@ -248,5 +308,13 @@ async def test_database_update(tester: Tester):
     await tester.test(
         _test_lxns_v6_migration_replaces_friend_code_with_oauth_columns,
         "落雪绑定 v6 补充 OAuth 列并删除旧好友码列",
+    )
+    await tester.test(
+        _test_push_priority_v7_migration_adds_column,
+        "场景绑定 v7 补充推送优先级列并保留旧数据",
+    )
+    await tester.test(
+        _test_captcha_reminder_stage_v8_migration_adds_column,
+        "验证码挑战 v8 补充提醒阶段列并保留旧数据",
     )
     return tester

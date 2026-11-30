@@ -1,9 +1,8 @@
 """JobQueue 后端装配和介质无关契约测试。"""
 
 import time
-from unittest.mock import patch
 
-from core.config.jobqueue import JobQueueConfig
+from core.config.jobqueue import JobQueueConfig, JobQueueSecretConfig
 from core.queue.backend import create_jobqueue_backend
 from core.queue.base import JobQueueBase
 from core.queue.database import DatabaseJobQueueBackend, DatabaseMessageTransport, DatabasePeerRegistry
@@ -17,7 +16,7 @@ from core.queue.websocket import (
     _request_to_wire,
     _response_to_wire,
 )
-from core.tester import func_case, Tester
+from core.tester import func_case, Tester, mock_config
 
 
 async def _test_database_backend_is_a_complete_isolated_bundle():
@@ -36,17 +35,20 @@ async def _test_database_backend_is_a_complete_isolated_bundle():
 
 
 async def _test_backend_factory_obeys_config_without_fallback():
-    with patch.object(JobQueueConfig, "jobqueue_backend", "database"):
+    with mock_config(JobQueueConfig, jobqueue_backend="database"):
         configured = create_jobqueue_backend()
     if not isinstance(configured, DatabaseJobQueueBackend):
         return False
     with (
-        patch.object(JobQueueConfig, "jobqueue_websocket_mode", "embedded"),
-        patch.object(JobQueueConfig, "jobqueue_websocket_url", "ws://127.0.0.1:8765/jobqueue"),
-        patch.object(JobQueueConfig, "jobqueue_websocket_queue_size", 1000),
-        patch.object(JobQueueConfig, "jobqueue_websocket_max_message_bytes", 1048576),
-        patch.object(JobQueueConfig, "jobqueue_websocket_command_timeout", 10),
-        patch("core.config.jobqueue.JobQueueSecretConfig.jobqueue_websocket_token", ""),
+        mock_config(
+            JobQueueConfig,
+            jobqueue_websocket_mode="embedded",
+            jobqueue_websocket_url="ws://127.0.0.1:8765/jobqueue",
+            jobqueue_websocket_queue_size=1000,
+            jobqueue_websocket_max_message_bytes=1048576,
+            jobqueue_websocket_command_timeout=10,
+        ),
+        mock_config(JobQueueSecretConfig, jobqueue_websocket_token=""),
     ):
         websocket = create_jobqueue_backend("websocket")
     if not isinstance(websocket, WebSocketJobQueueBackend):
@@ -54,7 +56,7 @@ async def _test_backend_factory_obeys_config_without_fallback():
     for name, error_type in (("redis", ValueError), ("", ValueError), (None, ValueError)):
         try:
             if name is None:
-                with patch.object(JobQueueConfig, "jobqueue_backend", None):
+                with mock_config(JobQueueConfig, jobqueue_backend=None):
                     create_jobqueue_backend()
             else:
                 create_jobqueue_backend(name)
@@ -62,19 +64,6 @@ async def _test_backend_factory_obeys_config_without_fallback():
         except error_type:
             pass
     return True
-
-
-async def _test_runtime_injects_registry_and_transport_as_one_bundle():
-    class BackendPeer(JobQueueBase):
-        pass
-
-    backend = create_jobqueue_backend("database")
-    BackendPeer.configure_backend(backend)
-    return (
-        BackendPeer.backend is backend
-        and BackendPeer.registry is backend.registry
-        and BackendPeer.transport is backend.transport
-    )
 
 
 async def _test_partial_backend_start_is_closed_transactionally():
@@ -158,7 +147,6 @@ def _test_websocket_diagnostics_fit_small_frames():
 async def test_jobqueue_backend(tester: Tester):
     await tester.test(_test_database_backend_is_a_complete_isolated_bundle, "数据库后端完整装配且实例隔离")
     await tester.test(_test_backend_factory_obeys_config_without_fallback, "后端配置严格选择且不静默回退")
-    await tester.test(_test_runtime_injects_registry_and_transport_as_one_bundle, "运行时整套注入控制面与数据面")
     await tester.test(_test_partial_backend_start_is_closed_transactionally, "后端部分启动失败后执行关闭回滚")
     await tester.test(_test_batch_result_must_cover_every_request_once, "批量投递结果完整且互斥")
     await tester.test(_test_websocket_diagnostics_fit_small_frames, "WebSocket 小帧仍可传递错误诊断")

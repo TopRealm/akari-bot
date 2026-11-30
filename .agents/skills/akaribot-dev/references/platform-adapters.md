@@ -8,8 +8,7 @@
 - [消息入口](#84-botpy)
 - [ContextManager 实现](#85-contextpy)
 - [启用适配器](#86-启用适配器)
-
-开始适配器改动前，同时读取主技能直接链接的 `architecture.md` 和 `messaging-and-parser.md`；若涉及配置、JobQueue 或 loader，再读取 `infrastructure.md`。不要把其他 reference 当作唯一入口，路由以主 `SKILL.md` 为准。
+- [出站网络设置](#87-出站网络设置)
 
 ---
 
@@ -43,6 +42,22 @@ target_prefix_list = [target_group_prefix, target_private_prefix]
 ```
 
 `sender_prefix_list` 与 `target_prefix_list` 是**必需**的：`core/client/init.py` 登记客户端时要用它们来判断某个 ID 属于哪个平台。中间那几个具体前缀的命名各平台并不统一（onebot / milky 用 `target_group_prefix` + `target_private_prefix`，discord 用 `target_channel_prefix` / `target_dm_channel_prefix` / `target_guild_prefix`，web 只有一个 `target_prefix`），按自己平台的场景类型取名即可，只要都收进 `target_prefix_list`。
+
+跨平台协议（如 Satori）在同一服务端可能桥接多个底层平台，场景与用户 ID 可在前缀之后继续携带底层平台名（如 `Satori|Channel|qq|<guild>|<channel>`）。`Alive.determine_target_from` 按最长前缀匹配，`target_prefix_list` 仍只登记 `Satori|Channel` / `Satori|Private`，`get_common_target_id()` 取得的仍是最后一段原始 ID。
+
+**术语词条**：会话称呼（群聊 / 频道 / 私聊）由 i18n 组件的 `{TERM:name}` 占位符解析，候选链由 `target_from` 与 `is_private` 推出（`core/builtins/session/terms.py`）。新增平台时在 `core/locales/terms/zh_cn.json` 追加词条：
+
+```json
+{
+    "target.myplatform": "频道",
+    "target.myplatform.group": "群聊"
+}
+```
+
+- 术语词条集中在 `core/locales/terms/` 目录，键名省略 `term.` 前缀，加载时自动补全；这样在共用平台身份（如 milky 与 onebot 都是 `QQ`）时可避免同名键冲突。
+- 键名规则：`term.<术语名>.<candidate>`。candidate 是 `target_from` 各段的小写形式以 `.` 连接（`MyPlatform|Group` → `target.myplatform.group`）；平台级默认值（`target.myplatform`）可覆盖该平台的其余场景。
+- `is_private=True` 的会话会命中共享的 `term.target.private`。
+- 新增词条后可执行 `~setup locale reload` 生效；构建期 `audit_terms()` 会检查引用与基础键是否齐备。
 
 ### 8.3 features.py
 
@@ -111,9 +126,10 @@ class MyPlatformContextManager(ContextManager):
     context: dict[str, Any] = {}
     features = platform_features
 
-    # 17 个抽象方法一个都不能少，不支持的能力写 pass 并在 Features 实例里置 False
+    # 需实现全部 17 个抽象方法；不支持的能力写 pass 并在 Features 实例中置 False
+    # check_native_permission 传 user_id 时查询该成员；平台查不到（私聊、非成员、无此接口）返回 False
     @classmethod
-    async def check_native_permission(cls, session_info) -> bool: ...
+    async def check_native_permission(cls, session_info, user_id=None) -> bool: ...
 
     @classmethod
     async def check_bot_state(cls, session_info) -> BotState: ...
@@ -179,6 +195,12 @@ class MyPlatformContextManager(ContextManager):
 enable = true
 # 平台特定配置
 ```
+
+### 8.7 出站网络设置
+
+适配器的对外请求统一读取 `core.config.network` 的 `proxy` 与 `ssl_verify`（已将未填写的空字符串归一化为 `None`）。SDK 支持 `proxy`/`ssl` 参数时直接传入，仅暴露连接器的（如 aiogram、py-cord）在连接器上配置。
+
+失败重发与出站限速优先使用 SDK 内置能力（如 qq-botpy-sdk 自带的 `err_code` 主动消息回退、`msg_seq` 轮换、指数退避与接口限流），适配器仅处理发送目标优先级排序或逐元素发送的部分成功逻辑。接入前需确认 SDK 相关开关是否为默认开启（例如未认证机器人需显式声明主动消息配额档位）。
 
 ---
 

@@ -6,11 +6,12 @@ from email.utils import format_datetime
 from typing import Awaitable, Callable
 
 from core.builtins.message.chain import Chainable, MessageChain
-from core.config.base import BaseConfig, CoreConfig, SMTPConfig, SMTPSecretConfig
+from core.config import BaseConfig, CoreConfig, SMTPConfig, SMTPSecretConfig
 from core.constants.path import assets_path
 from core.exports import exports
 from core.i18n import Locale, safe_strftime
 from core.logger import Logger
+from core.utils.timezone import core_now
 
 locale = Locale(BaseConfig.default_locale)
 LOGO_PATH = assets_path / "akaribot_logo.png"
@@ -41,7 +42,7 @@ def _build_email_html(body: str, footer: str) -> str:
         <div>{body.replace(chr(10), "<br>")}</div>
         <div style="margin-top:24px">
           <img src="cid:akaribot_logo" height="64" alt="AkariBot Logo"><br>
-          <span>{safe_strftime(datetime.now(), locale.t_str("{I18N:time.date.format} {I18N:time.time.format}"))}</span>
+          <span>{safe_strftime(core_now(), locale.t_str("{I18N:time.date.format} {I18N:time.time.format}"))}</span>
         </div>
         <div style="margin-top:20px;font-size:12px;color:#808080">{footer}</div>
       </body>
@@ -49,7 +50,7 @@ def _build_email_html(body: str, footer: str) -> str:
     """
 
 
-def send_email(subject: str, body: str) -> None:
+def send_email(subject: str, body: str, timeout: float | None = None) -> None:
     emailmsg = EmailMessage()
 
     emailmsg["Date"] = format_datetime(datetime.now(UTC), usegmt=True)
@@ -75,14 +76,15 @@ def send_email(subject: str, body: str) -> None:
         html_part = emailmsg.get_payload()[-1]
         html_part.add_related(logo_data, maintype="image", subtype="png", cid="<akaribot_logo>")
 
+    smtp_kwargs = {} if timeout is None else {"timeout": timeout}
     if SMTPConfig.smtp_ssl:
-        with smtplib.SMTP_SSL(SMTPConfig.smtp_host, int(SMTPConfig.smtp_port)) as server:
+        with smtplib.SMTP_SSL(SMTPConfig.smtp_host, int(SMTPConfig.smtp_port), **smtp_kwargs) as server:
             if SMTPConfig.smtp_username:
                 server.login(SMTPConfig.smtp_username, SMTPSecretConfig.smtp_password)
             server.send_message(emailmsg)
         return
 
-    with smtplib.SMTP(SMTPConfig.smtp_host, int(SMTPConfig.smtp_port)) as server:
+    with smtplib.SMTP(SMTPConfig.smtp_host, int(SMTPConfig.smtp_port), **smtp_kwargs) as server:
         server.ehlo()
         if SMTPConfig.smtp_starttls:
             server.starttls()
@@ -104,6 +106,7 @@ async def send_report(
         subject = f"[AkariBot] {locale.t_str(subject)}"
         if body is None:
             body = MessageChain.assign(message).as_sendable(enable_markdown=False).to_str()
+        body = locale.t_str(body)
         try:
             await asyncio.to_thread(send_email, subject, body)
         except Exception:

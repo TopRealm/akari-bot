@@ -4,7 +4,7 @@ from akari_bot_i18n.i18n import build_locale_snapshot
 from core.builtins.bot import Bot
 from core.builtins.message.chain import MessageChain
 from core.builtins.message.internal import ActionText, I18NContext, Plain, Url
-from core.config.base import CoreConfig
+from core.config.core import CoreConfig
 from core.constants import all_locales_path, lang_list, weblate_lang_codes
 from core.i18n import Locale, get_available_locales
 from core.utils.http import get_url
@@ -108,7 +108,7 @@ async def _(msg: Bot.MessageSession):
 async def _(msg: Bot.MessageSession, lang: str):
     if lang in get_available_locales():
         await msg.session_info.target_union_info.edit_attr("locale", lang)
-        await msg.send_message(Locale(lang).t("message.success"))
+        await msg.send_message(msg.session_info.locale.with_locale(lang).t("message.success"))
         await msg.finish(await build_translation_notice(lang))
     else:
         await msg.finish([I18NContext("core.message.setup.locale.set.invalid"), *build_locale_list(msg)])

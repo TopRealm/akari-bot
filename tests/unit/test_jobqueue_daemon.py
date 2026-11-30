@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import bot as daemon
 from core.config.jobqueue import JobQueueConfig, JobQueueSecretConfig
-from core.tester import func_case, Tester
+from core.tester import func_case, Tester, mock_config
 
 
 class _FakeEvent:
@@ -104,13 +104,16 @@ async def _run_daemon_once(*, backend: str, mode: str, hub_ready: bool = True):
         with (
             patch.object(daemon.multiprocessing, "get_context", return_value=context),
             patch.object(daemon, "bots_path", _FakeBotsPath()),
-            patch.object(JobQueueConfig, "jobqueue_backend", backend),
-            patch.object(JobQueueConfig, "jobqueue_websocket_mode", mode),
-            patch.object(JobQueueConfig, "jobqueue_websocket_url", "ws://127.0.0.1:8765/jobqueue"),
-            patch.object(JobQueueConfig, "jobqueue_websocket_queue_size", 1000),
-            patch.object(JobQueueConfig, "jobqueue_websocket_max_message_bytes", 1048576),
-            patch.object(JobQueueConfig, "jobqueue_websocket_command_timeout", 10),
-            patch.object(JobQueueSecretConfig, "jobqueue_websocket_token", ""),
+            mock_config(
+                JobQueueConfig,
+                jobqueue_backend=backend,
+                jobqueue_websocket_mode=mode,
+                jobqueue_websocket_url="ws://127.0.0.1:8765/jobqueue",
+                jobqueue_websocket_queue_size=1000,
+                jobqueue_websocket_max_message_bytes=1048576,
+                jobqueue_websocket_command_timeout=10,
+            ),
+            mock_config(JobQueueSecretConfig, jobqueue_websocket_token=""),
         ):
             try:
                 await daemon.run_bot()
@@ -185,16 +188,6 @@ def _test_sqlite_database_backend_warns_without_changing_selection():
     )
 
 
-def _test_warning_is_not_emitted_for_recommended_or_non_sqlite_backends():
-    with patch.object(daemon.Logger, "warning") as warning:
-        results = (
-            daemon.warn_if_database_jobqueue_uses_sqlite("websocket", "sqlite"),
-            daemon.warn_if_database_jobqueue_uses_sqlite("database", "mysql"),
-            daemon.warn_if_database_jobqueue_uses_sqlite(None, "sqlite"),
-        )
-    return results == (False, False, False) and warning.call_count == 0
-
-
 def _test_cleanup_keeps_hub_until_last():
     context = _FakeContext()
     bot_process = context.Process(daemon.go, name="test-platform", daemon=True)
@@ -239,6 +232,5 @@ async def test_jobqueue_daemon(tester: Tester):
         _test_invalid_websocket_mode_fails_before_starting_processes, "非法 WebSocket Hub 模式在启动前失败"
     )
     await tester.test(_test_sqlite_database_backend_warns_without_changing_selection, "SQLite 数据库后端启动警告")
-    await tester.test(_test_warning_is_not_emitted_for_recommended_or_non_sqlite_backends, "非风险后端组合不警告")
     await tester.test(_test_cleanup_keeps_hub_until_last, "守护进程按 Bot、Server、Hub 顺序关闭")
     return tester

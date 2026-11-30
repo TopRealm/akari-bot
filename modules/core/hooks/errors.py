@@ -11,7 +11,7 @@ from core.builtins.message.chain import MessageChain, match_kecode
 from core.builtins.message.internal import Image, I18NContext, Markdown, Plain
 from core.builtins.parser.hooks import HookPoint
 from core.component import module
-from core.config.base import CoreConfig
+from core.config.core import CoreConfig
 from core.constants.exceptions import (
     AbuseWarning,
     ExternalException,
@@ -36,7 +36,7 @@ BUG_EMOTES = tuple(sorted((COMMON_EMOTE_DIR / "bug").glob("*.gif")))
 
 
 async def send_common_emote(msg: "Bot.MessageSession", emotes: tuple[Path, ...]) -> None:
-    if not CoreConfig.use_emote or not msg.session_info.support_image or not emotes:
+    if not msg.session_info.emote_enabled or not msg.session_info.support_image or not emotes:
         return
     try:
         await msg.send_message(Image(Random.choice(emotes)), quote=False)

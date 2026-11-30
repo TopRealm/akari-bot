@@ -11,7 +11,7 @@ from core.builtins.session.info import SessionInfo
 from core.builtins.temp import Temp
 from core.builtins.utils import command_prefix
 from core.client.init import client_cleanup, client_init
-from core.config.base import BaseConfig, CoreConfig
+from core.config import BaseConfig, CoreConfig
 from core.constants.default import confirm_command_default
 from core.database.models import SenderUnionInfo, TargetUnionInfo, UnfriendlyActionRecords
 from core.i18n import Locale
@@ -180,6 +180,13 @@ async def message_handler(event: dict) -> None:
         segments = segments[1:]
         if not _has_content(segments):
             segments = [{"type": "text", "data": {"text": f"{command_prefix[0]}help"}}]
+    segments = [
+        segment
+        for segment in segments
+        if not (segment.get("type") == "mention" and _is_self((segment.get("data") or {}).get("user_id")))
+    ]
+    if at_message and not _has_content(segments):
+        segments = [{"type": "text", "data": {"text": f"{command_prefix[0]}help"}}]
     if mention_required and not at_message and context == "group":
         return
 

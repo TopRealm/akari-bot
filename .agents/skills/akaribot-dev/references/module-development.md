@@ -12,11 +12,6 @@
 - [主动消息与状态系统](#711-主动发送消息)
 - [等待用户交互](#715-等待用户交互)
 
-修改模块配置或数据库模型时，同时读取主技能直接链接的 `infrastructure.md`。修改 `MessageSession`、消息元素或 parser 行为时，同时读取 `messaging-and-parser.md`。测试规则只以 `testing.md` 为准。
-
----
-
-
 ---
 
 ## 11. 常见开发任务速查
@@ -26,7 +21,7 @@
 1. 在 `modules/` 下创建目录
 2. 创建 `__init__.py`，使用 `module()` 注册
 3. 添加命令、正则、定时任务
-4. 可选：创建 `config.py`、`database/models.py`；有任何面向用户的文本时必须创建 `locales/zh_cn.json`，不要编辑其他语言文件
+4. 可选：创建 `config.py`、`database/models.py`；包含面向用户的文本时创建 `locales/zh_cn.json`
 
 ### 添加新命令
 
@@ -50,8 +45,15 @@ status, reload_count = await ModulesManager.reload_module("module_name")
 
 直接编辑 `config/*.toml` 即可，**不需要任何重载命令**：配置读取会触发 `CFGManager.watch()`；它按短时间间隔扫描 mtime，发现变动就自动 `load()`，因此修改可能延迟至多一个 watch 间隔生效。
 
----
+### 获取当前时间 / 时区
 
+模块中按用途通过以下入口获取时间与时区（不使用跟随宿主服务器时区的 `datetime.now()`、`date.today()`、`time.localtime()`）：
+
+- **核心默认时区**（全局配置、定时任务、跨场景数据）：`from core.utils.timezone import core_now, core_today, core_tz`
+- **场景业务时区**（命令中的“今天/本周”等会影响业务判定的时间）：`msg.session_info.now()`、`msg.session_info.today()`、`msg.session_info.tz`
+- **用户展示时区**：`msg.format_time(...)` 或 `FormattedTime(...)`；它们只影响渲染，不参与业务判定
+
+需要自己解析或格式化偏移时使用 `core.utils.func.parse_offset` / `format_offset`。
 
 ---
 
@@ -59,11 +61,7 @@ status, reload_count = await ModulesManager.reload_module("module_name")
 
 ### 核心原则
 
-> **国际化优先**: 模块内默认**不编写纯文本消息**，所有面向用户的文本必须使用 `I18NContext` 组件进行国际化。编写代码时只在对应模块目录下的 `locales/zh_cn.json` 添加或修改本地化节点；简体中文是基础语言。
->
-> 例外情况：仅在调试日志、内部逻辑字符串等不面向用户的场景可使用纯文本。
->
-> **翻译文件归属**：除非用户明确要求处理翻译或 Weblate 同步结果，否则**禁止创建、修改、删除或机械同步 `core/**/locales/`、`bots/**/locales/`、`modules/**/locales/` 中 `zh_cn.json` 以外的语言 JSON**，包括 `en_us.json`、`zh_tw.json`、`ja_jp.json`、`ko_kr.json` 等。其他语言由 Weblate 及其 bot 自动提交；即使现有翻译缺少新键，也只更新 `zh_cn.json`，不要复制简体中文或自行翻译补齐。`assets/config_store/<语言>/` 属于配置模板派生物，不在这条 Weblate 规则内；非 `zh_cn` 版本也不要手改，应交给配置生成自动化。
+> **国际化与语言文件**：模块内面向用户的文本统一使用 `I18NContext`，仅在调试日志或内部逻辑中使用纯文本。代码改动只维护对应模块目录下的 `locales/zh_cn.json`；其他语言文件由 Weblate 自动同步，`assets/config_store/<语言>/` 由配置生成脚本派生，均不手动修改。
 
 ### 7.1 基本结构
 
@@ -75,8 +73,8 @@ modules/my_module/
 ├── database/
 │   └── models.py        # 数据库模型（可选）
 ├── locales/             # 国际化文件（必需）
-│   ├── zh_cn.json       # 简体中文（基础语言，由代码贡献者维护）
-│   └── ...              # 其他语言由 Weblate bot 维护，不要手动改动
+│   ├── zh_cn.json       # 简体中文（基础语言）
+│   └── ...              # 其他语言（Weblate 自动维护）
 └── utils/               # 工具函数（可选）
 ```
 
@@ -154,6 +152,12 @@ async def _(msg): ...
 # i18n 描述（双花括号）
 @my_mod.command("hello {{I18N:my_module.help.hello}}")
 
+# 场景未启用所属模块时仍可执行
+@my_mod.command("verify <token> {{I18N:my_module.help.verify}}", available_without_enable=True)
+
+# 不参与执行锁：长时间运行时不阻塞同一用户的其他命令，也不会被其他命令阻塞
+@my_mod.command("fetch <url> {{I18N:my_module.help.fetch}}", parallel=True)
+
 # 带选项描述（options_desc 的值用单花括号 {I18N:...}）
 @my_mod.command(
     "search <query> [-l <lang>] {{I18N:my_module.help.search}}",
@@ -181,7 +185,7 @@ async def _(msg: Bot.MessageSession, bid: str, get_detail=False):
 | 找不到对应值 | 用函数默认值；没默认值就传 `None` |
 | 注解为 `Param("<名字>", 类型)` | 显式指定要取哪个 key（参数名和模板名不一致时用） |
 
-> ⚠️ **`MessageSession` 参数必须注解成 `Bot.MessageSession`**。框架是按 `param_obj.annotation == bot.MessageSession` 判定的，直接 `from core.builtins.session.internal import MessageSession` 再拿它当注解**不生效**——日志里会打 `has no Bot.MessageSession parameter, did you forgot to add it?`，运行时行为也会错乱。源码里的原话就是「Remember: MessageSession IS NOT Bot.MessageSession」。
+> ⚠️ **`MessageSession` 参数必须注解成 `Bot.MessageSession`**。框架是按 `param_obj.annotation == bot.MessageSession` 判定的，直接 `from core.builtins.session.internal import MessageSession` 再拿它当注解**不生效**——日志里会打 `has no Bot.MessageSession parameter, did you forgot to add it?`，运行时行为也会错乱。源码里的原话就是“Remember: MessageSession IS NOT Bot.MessageSession”。
 >
 > 另：注入只在 `parsed_msg` 非空时发生。裸 `@my_mod.command()`（无模板）的函数只能有一个参数。
 
@@ -243,7 +247,7 @@ async def _(msg):
         await msg.finish(I18NContext("my_module.error.permission"))
 ```
 
-`check_permission()` 覆盖群组管理员 / 自定义管理员 / 超级用户三类；`check_native_permission()` 才是问平台要原生权限。`msg.finish()` 会抛 `SessionFinished`，所以后面不需要 `return`。
+`check_permission()` 覆盖群组管理员 / 自定义管理员 / 超级用户三类；`check_native_permission()` 才是问平台要原生权限，传入平台 ID 可查询指定成员（默认发话者）。`msg.finish()` 会抛 `SessionFinished`，所以后面不需要 `return`。
 
 ### 7.6 模块配置
 
@@ -251,7 +255,7 @@ async def _(msg):
 
 ```python
 # modules/ai/config.py —— 真实例子
-from core.config.decorator import on_module_config
+from core.builtins.config.decorator import on_module_config
 
 @on_module_config("ai")
 class AiConfig:
@@ -273,16 +277,12 @@ timeout = AiConfig.llm_timeout
 api_key = AiConfigSecret.e2b_api_key
 ```
 
-- 模板类**不依赖模块对象**，因而是叶子模块，同包内任何文件都可以在顶层导入它；用 `Bind.Module.config()` 声明会因 `from . import <模块变量>` 造成循环导入
-- 传给 `on_module_config()` 的模块名通常须与 `module()` 声明的一致；模块主名为连字符、下划线形式作为命令别名保留时，配置表名可沿用下划线形式。其它不一致会被 `tests/unit/test_config_template.py` 拦下
-- 配置类**不会被实例化**，只是当作声明式 schema 用；不要在里面写方法或 `__init__`
-- 默认值决定类型校验，所以 `llm_timeout: float = 60` 这种要注意别写成 `int`
+- 模板类不依赖模块对象（叶子模块），包内文件可在顶层直接导入；传给 `on_module_config()` 的模块名须与 `module()` 声明一致（主名为连字符且下划线形式作为别名保留时，配置表名可沿用下划线形式）。
+- 配置类仅作为声明式 schema 使用，不被实例化，默认值决定类型校验。
 
 ### 7.7 数据库模型
 
-模块模型放在 `modules/<模块名>/database/models.py`。`core/database/__init__.py:34` 的 `fetch_module_db()` 会用 `pkgutil.iter_modules(modules.__path__)` 遍历所有模块，尝试 `find_spec("modules.<name>.database.models")`——**存在即自动注册到 Tortoise 的 `models` app，不需要手动登记**；找不到就静默跳过。
-
-表名约定：模块内定义 `table_prefix = "module_<模块名>_"`，各表用 f-string 拼。
+模块模型放在 `modules/<模块名>/database/models.py`，`core/database/__init__.py` 的 `fetch_module_db()` 会自动发现并注册到 Tortoise 的 `models` app（`database/__init__.py` 须存在，可为空文件）。表名约定在模块内定义 `table_prefix = "module_<模块名>_"`。
 
 ```python
 # modules/cytoid/database/models.py —— 真实例子
@@ -314,10 +314,9 @@ class CytoidBindInfo(DBModel):
         ...
 ```
 
-- 必须继承 `core.database.base.DBModel`（不是 `tortoise.Model`），它提供 `get_by_target_id` 等便利方法
-- 会话归属数据用 `union_id = fields.CharField(max_length=512, primary_key=True)`，并按归属声明 `union_scope = UNION_SCOPE_SENDER` 或 `UNION_SCOPE_TARGET`；不要新增 `sender_id` / `target_id` 状态列把同一用户或场景按平台割裂
-- 业务逻辑习惯写成模型上的 `@classmethod`，而不是散在命令函数里
-- `database/__init__.py` 可以是空文件，但**必须存在**，否则 `find_spec` 找不到
+- 继承 `core.database.base.DBModel`，使用其提供的 `get_by_target_id(msg)` / `get_by_sender_id(msg)` 方法（内部先将平台 ID 解析为 union，再按 `union_id` 查询或创建）。
+- 会话归属数据以 `union_id` 为主键，并按归属声明 `union_scope = UNION_SCOPE_SENDER` 或 `UNION_SCOPE_TARGET`。
+- 业务逻辑建议写为模型上的 `@classmethod`。
 
 ```python
 from modules.my_module.database.models import MyModuleData
@@ -326,8 +325,6 @@ data = await MyModuleData.get_by_target_id(msg)
 data.data["key"] = "value"
 await data.save()
 ```
-
-用户归属模型对应使用 `await MyModuleData.get_by_sender_id(msg)`。这两个方法会先把平台 ID 解析为 union，再按 `union_id` 查询或创建。
 
 ### 7.8 定时任务
 
@@ -381,11 +378,10 @@ result = await Bot.Hook.trigger("wiki.autosearch", session_info, args={"title": 
 
 #### 规则
 
-- **所有面向用户的文本必须使用 `I18NContext`**，禁止直接使用 `Plain("纯文本")`
-- **只编辑 `zh_cn.json`**；其他语言文件由 Weblate bot 维护，不得自行新增、补键、翻译或同步
-- 命令模板中的描述使用 `{{I18N:key}}` 语法
-- 模块 `desc` 参数使用 `{I18N:key}` 语法（单花括号）
-- 参数化消息使用 `string.Template` 格式的 `${param}` 占位符
+- 面向用户的文本使用 `I18NContext`，仅编辑 `locales/zh_cn.json`。
+- 命令模板中的描述使用 `{{I18N:key}}` 语法（双花括号），模块 `desc` 参数使用 `{I18N:key}` 语法（单花括号）。
+- 参数化消息使用 `string.Template` 格式的 `${param}` 占位符。
+- 指代当前会话时使用术语占位符 `{TERM:target}`。
 
 #### 语言文件格式
 
@@ -433,17 +429,20 @@ async def _(msg: Bot.MessageSession):
     await msg.finish(I18NContext("my_module.message.hello"))
 ```
 
-#### 错误示例（禁止）
+#### 术语占位符 `{TERM:name}`
 
-```python
-# ❌ 错误：使用纯文本
-await msg.finish("操作成功！")
-await msg.finish(f"你好，{name}！")
+会话本身（QQ 群聊、Discord 频道、私聊等）在不同平台有不同称呼。文案需要指代当前会话时写 `{TERM:target}`，由 i18n 组件按会话的平台与上下文解析，不要写死“场景”：
 
-# ✅ 正确：使用 I18NContext
-await msg.finish(I18NContext("my_module.message.success"))
-await msg.finish(I18NContext("my_module.message.greeting", name=name))
+```json
+{
+    "my_module.message.blocked": "本{TERM:target}已被停用。",
+    "my_module.message.summary": "{TERM:target,count=${count}} 共有 ${count} 条动态。"
+}
 ```
+
+- 解析结果按平台而异：QQ 群显示“群聊”、Discord 频道显示“频道”、私聊显示“私聊”；未声明术语的平台回落到基础术语“场景”。
+- 占位符可带参数（`{TERM:target,count=3}`），参数只插值进术语自身的文本，不参与变体选择；缺参数时术语里的 `${param}` 原样保留。
+- 术语词条集中在 `core/locales/terms/zh_cn.json`，键名省略 `term.` 前缀（如 `"target": "场景"`、`"target.discord": "频道"`），加载时自动补全；构建期 `audit_terms()` 会校验术语引用。
 
 ### 7.11 主动发送消息
 
@@ -490,6 +489,8 @@ if remaining > 0:
 cd.reset()  # 重新计时
 ```
 
+模块自带默认冷却时用 `CoolDown.for_command(command, msg, default)`：场景管理员通过 `setup cooldown <second> -m <module>` 设置的命令级冷却会覆盖 `default`，未设置或已用 `reset` 清除时才用默认值，这样同一个数值不会在命令级策略与模块代码里各算一次。
+
 ### 7.13 使用花瓣系统
 
 ```python
@@ -533,12 +534,12 @@ play_state.disable()  # 结束
 | 方法              | 作用                                       |
 | ----------------- | ------------------------------------------ |
 | `enable()`        | 开启游戏事件并刷新过期时间                 |
-| `disable()`       | 关闭游戏事件                               |
+| `disable()`       | 关闭游戏事件，并取消该局尚在挂起的等待     |
 | `check() -> bool` | 读取 `_status`，未开启/已过期返回 `False`  |
 | `update(**kwargs)`| 写入局内数据                               |
 | `get(key, default)`| 读取局内数据                              |
 
-> 状态是**进程内内存**（不落库），server 进程重启即丢失。`_status` 是保留键，不要用 `update(_status=...)` 覆盖。
+> 状态是**进程内内存**（不落库），server 进程重启即丢失。`_status`、`_generation` 与 `_session` 是保留键，不要用 `update()` 覆盖。`disable()` 会依据 `_session` 取消开启该局命令的等待任务，停局后主流程立即以 `WaitCancelException` 退出。
 
 ### 7.15 等待用户交互
 
@@ -546,7 +547,7 @@ play_state.disable()  # 结束
 
 | 方法 | 签名要点 | 返回 |
 |------|----------|------|
-| `wait_confirm` | `(message_chain=None, quote=True, delete=True, timeout=120, append_instruction=True, no_confirm_action=True)` | `bool` |
+| `wait_confirm` | `(message_chain=None, quote=True, delete=True, timeout=120, append_instruction=True, no_confirm_action=True, consume_any_message=False, confirm_token=None)` | `bool` |
 | `wait_next_message` | `(message_chain=None, quote=True, delete=False, timeout=120, append_instruction=True, possibly_choices=None)` | `MessageSession` |
 | `wait_reply` | `(message_chain, quote=True, delete=False, timeout=120, all_=False, append_instruction=True)` | `MessageSession` |
 | `wait_anyone` | `(message_chain=None, quote=False, delete=False, timeout=120)` | `MessageSession` |
@@ -557,6 +558,13 @@ if await msg.wait_confirm(I18NContext("my_module.message.confirm")):
     await msg.finish(I18NContext("my_module.message.confirmed"))
 else:
     await msg.finish(I18NContext("my_module.message.cancelled"))
+
+# 严格确认（高风险操作用：用户必须完全回复口令）
+if await msg.wait_confirm(
+    I18NContext("my_module.message.danger"),
+    confirm_token=I18NContext("my_module.message.danger.token"),
+):
+    await msg.finish(I18NContext("my_module.message.done"))
 
 # 等待下一条消息
 next_msg = await msg.wait_next_message(I18NContext("my_module.message.ask"))
@@ -570,13 +578,14 @@ await msg.finish(I18NContext("my_module.message.greeting", name=reply.as_display
 answer = await msg.wait_anyone(timeout=30)
 ```
 
-> ⚠️ **超时不返回 `None`，而是 `raise WaitCancelException`。** 所以 `if next_msg:` 这种写法是没意义的——超时时根本走不到那一行。`WaitCancelException` 继承自 **`BaseException`**（见 §12.8），框架会在外层捕获并给用户发提示，模块里通常**不要**自己 catch。
->
-> 其他共同行为：
-> - 进入等待前会 `ExecutionLockList.remove(self)` + `end_typing()`，所以等待期间用户可以触发别的命令
-> - `wait_confirm` 在配置 `no_confirm` 为真时**直接返回 `no_confirm_action`**（默认 `True`），不发消息也不等待——写破坏性操作时要意识到确认可能被全局跳过
-> - `append_instruction=True` 会自动追加平台相关的操作提示（反应 / 回复 / 文本），一般别关
-> - `message_chain` 不填就只等不发；`wait_reply` 例外，它是必填的
+> **超时与交互行为**：
+> - 超时不会返回 `None`，而是抛出继承自 `BaseException` 的 `WaitCancelException`（见 §12.8），由框架在外层捕获并向用户发送超时提示，模块内通常无需捕获。
+> - 进入等待前会自动释放 `ExecutionLockList` 并调用 `end_typing()`，等待期间用户可以触发其他命令。
+> - 并行等待（`wait_next_message`、`wait_anyone`，以及不支持引用的平台的 `wait_reply`）不会消费命令消息：形如 `~module ...` 的输入照常执行，等待继续挂起，因此不会把命令误当作回答。
+> - `wait_confirm` 在全局配置 `no_confirm` 为真时直接返回 `no_confirm_action`（默认 `True`），不发送消息也不等待。
+> - `confirm_token` 要求用户完全回复指定口令才通过（字符串按原文比对，`I18NContext` 按会话语言解析后比对，忽略首尾空白）；该模式不发送按钮或反应提示，也不受 `no_confirm` 影响。
+> - `append_instruction=True` 会自动追加平台相关的操作提示（反应 / 回复 / 文本）。
+> - `message_chain` 省略时仅等待不发消息；`wait_reply` 的 `message_chain` 为必填参数。
 
 ---
 

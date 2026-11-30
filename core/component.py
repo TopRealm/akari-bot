@@ -9,7 +9,7 @@ from apscheduler.triggers.date import DateTrigger
 
 from core.builtins.parser.args import parse_template
 from core.builtins.types import MessageElement
-from core.config.decorator import _process_class
+from core.builtins.config.decorator import process_config_class
 from core.constants.exceptions import InvalidTemplatePattern
 from core.loader import ModulesManager
 from core.module_runtime import ModuleRuntimeManager, RuntimeResource
@@ -31,9 +31,11 @@ class Bind:
             required_admin: bool = False,
             required_superuser: bool = False,
             required_base_superuser: bool = False,
+            available_without_enable: bool = False,
             available_for: str | list | tuple = "*",
             exclude_from: str | list | tuple = "",
             load: bool = True,
+            parallel: bool = False,
             priority: int = 1,
         ):
             """绑定模块命令。
@@ -44,10 +46,12 @@ class Bind:
             :param required_admin: 此命令是否需要场景管理员权限。
             :param required_superuser: 此命令是否仅超级用户可执行。
             :param required_base_superuser: 此命令是否仅基础超级用户可执行。
+            :param available_without_enable: 场景未启用所属模块时此命令仍可执行。
             :param available_for: 此命令支持的平台列表。
             :param exclude_from: 此命令排除的平台列表。
             :param load: 是否加载此命令。
             :param priority: 匹配优先级，数值越大优先级越高。
+            :param parallel: 此命令不参与执行锁，可与其他命令并行执行。
             """
 
             def decorator(function):
@@ -73,8 +77,10 @@ class Bind:
                         required_admin=required_admin,
                         required_superuser=required_superuser,
                         required_base_superuser=required_base_superuser,
+                        available_without_enable=available_without_enable,
                         available_for=available_for,
                         exclude_from=exclude_from,
+                        parallel=parallel,
                         load=load,
                         priority=priority,
                     ),
@@ -293,6 +299,7 @@ class Bind:
             available_for: str | list | tuple = "*",
             exclude_from: str | list | tuple = "",
             load: bool = True,
+            parallel: bool = False,
             priority: int = 1,
         ): ...
 
@@ -335,7 +342,7 @@ class Bind:
             """声明模块的配置模板。
 
             .. deprecated::
-                请改用 :func:`core.config.decorator.on_module_config`。
+                请改用 :func:`core.builtins.config.decorator.on_module_config`。
                 本方法要求配置模板反向导入模块对象（``from . import <模块变量>``），
                 同包内任何文件在顶层读取该模板都会与包的初始化互相等待而形成循环导入。
 
@@ -344,7 +351,7 @@ class Bind:
             """
 
             def wrap(cls):
-                return _process_class(cls, "module_" + self.module_name, secret=secret)
+                return process_config_class(cls, "module_" + self.module_name, secret=secret)
 
             if cls is None:
                 return wrap

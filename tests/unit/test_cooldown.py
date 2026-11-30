@@ -2,7 +2,7 @@
 
 import time
 
-from core.utils.cooldown import CoolDown, _cd_dict
+from core.utils.cooldown import COMMAND_COOLDOWNS_KEY, CoolDown, _cd_dict, get_command_cooldown
 from core.tester import func_case, Tester
 from core.tester.mock.session import MockMessageSession
 
@@ -21,16 +21,6 @@ async def _test_cooldown_init():
             and cd.channel_key == msg.session_info.channel_key
             and cd.sender_union_id == msg.session_info.sender_union_id
         )
-    except Exception:
-        return False
-
-
-async def _test_cooldown_init_whole_target():
-    try:
-        msg = MockMessageSession("~test")
-        await msg.async_init("~test")
-        cd = CoolDown("test_cmd", msg, delay=120, whole_target=True)
-        return cd.whole_target is True and cd.delay == 120
     except Exception:
         return False
 
@@ -89,30 +79,30 @@ async def _test_cooldown_check_readonly():
         return False
 
 
-async def _test_cooldown_get_cd_dict_creates():
+async def _test_command_cooldown_override():
     try:
         _cd_dict.clear()
         msg = MockMessageSession("~test")
         await msg.async_init("~test")
-        cd = CoolDown("dict_create_test", msg, delay=30)
-        cd_dict = cd._get_cd_dict()
-        from core.utils.container import ExpiringTempDict
+        target = msg.session_info.target_union_info
+        default = CoolDown.for_command("wordle", msg, 180)
+        if default.delay != 180 or default.key != "wordle" or get_command_cooldown(msg, "wordle") is not None:
+            return False
 
-        return isinstance(cd_dict, ExpiringTempDict)
-    except Exception:
-        return False
+        await target.edit_target_data(COMMAND_COOLDOWNS_KEY, {"wordle": 15})
+        if CoolDown.for_command("wordle", msg, 180).delay != 15:
+            return False
+        # 未单独设置的命令仍使用模块传入的默认值
+        if CoolDown.for_command("ai", msg, 10).delay != 10:
+            return False
 
+        # 存储层用 0 表示该命令不受冷却限制（setup off 写入）
+        await target.edit_target_data(COMMAND_COOLDOWNS_KEY, {"wordle": 0})
+        if get_command_cooldown(msg, "wordle") != 0 or CoolDown.for_command("wordle", msg, 180).delay != 0:
+            return False
 
-async def _test_cooldown_multiple_keys():
-    try:
-        _cd_dict.clear()
-        msg = MockMessageSession("~test")
-        await msg.async_init("~test")
-        cd1 = CoolDown("key_a", msg, delay=60)
-        cd2 = CoolDown("key_b", msg, delay=120)
-        d1 = cd1._get_cd_dict()
-        d2 = cd2._get_cd_dict()
-        return d1 is not d2
+        await target.edit_target_data(COMMAND_COOLDOWNS_KEY, None)
+        return get_command_cooldown(msg, "wordle") is None and CoolDown.for_command("wordle", msg, 180).delay == 180
     except Exception:
         return False
 
@@ -121,11 +111,9 @@ async def _test_cooldown_multiple_keys():
 async def test_cooldown(tester: Tester):
     """core.utils.cooldown: CoolDown 冷却系统测试"""
     await tester.test(_test_cooldown_init, "CoolDown 初始化测试")
-    await tester.test(_test_cooldown_init_whole_target, "CoolDown whole_target 初始化测试")
     await tester.test(_test_cooldown_check_no_cooldown, "CoolDown 无冷却时 check 测试")
     await tester.test(_test_cooldown_reset, "CoolDown reset 计时测试")
     await tester.test(_test_cooldown_expired, "CoolDown 冷却结束测试")
     await tester.test(_test_cooldown_check_readonly, "CoolDown check 只读测试")
-    await tester.test(_test_cooldown_get_cd_dict_creates, "CoolDown _get_cd_dict 创建测试")
-    await tester.test(_test_cooldown_multiple_keys, "CoolDown 多 key 独立测试")
+    await tester.test(_test_command_cooldown_override, "命令单独设置的冷却解析测试")
     return tester
