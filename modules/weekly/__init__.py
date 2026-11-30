@@ -1,23 +1,57 @@
 import re
 from html import unescape
+from typing import Awaitable, Callable, List, cast
 from urllib import parse
 
 import orjson
+from bs4 import BeautifulSoup
 
 from core.builtins.bot import Bot
 from core.builtins.message.chain import MessageChain
 from core.builtins.message.internal import Plain, Image, Url, I18NContext
+from core.builtins.types import MessageElement
 from core.component import module
 from core.i18n import Locale
+from core.logger import Logger
 from core.utils.http import get_url
 from core.utils.timezone import core_today
+from core.utils.image import msgchain2image
+from modules.wiki.utils.screenshot_image import generate_screenshot_v2
+from modules.wiki.utils.wikilib import WikiLib
+from .rss_utils import RSSFeedError
+from .teahouse import get_rss as get_teahouse_rss
+from .ysarchives import get_rss as get_ysarchives_rss
+
+
+async def _fetch_rss_with_fallback(fetcher: Callable[[], Awaitable[str]], feed_key: str, locale: Locale) -> str:
+    try:
+        return await fetcher()
+    except RSSFeedError as exc:
+        Logger.warning(f"weekly.{feed_key}: {exc}")
+    except Exception:
+        Logger.exception(f"weekly.{feed_key}: unexpected error")
+    return locale.t("weekly.message.rss_error", source=locale.t(f"weekly.feed.{feed_key}"))
+
+
+async def _finish_text(msg: Bot.MessageSession, text: str):
+    await msg.finish(MessageChain.assign([Plain(text)]))
+
+
+async def _finish_text_as_image(msg: Bot.MessageSession, text: str):
+    chain = MessageChain.assign([Plain(text)])
+    images = await msgchain2image(chain, msg)
+    if not images or isinstance(images, bool):
+        await msg.finish(chain)
+        return
+    message_images = cast(List[MessageElement], list(images))
+    await msg.finish(MessageChain.assign(message_images))
+
+
+def _resolve_locale(msg: Bot.MessageSession) -> Locale:
+    return msg.session_info.locale or Locale("zh_cn")
 
 
 async def get_weekly(with_img=False, zh_tw=False):
-    from bs4 import BeautifulSoup
-
-    from modules.wiki.utils.wikilib import WikiLib
-
     locale = Locale("zh_cn" if not zh_tw else "zh_tw")
     result = orjson.loads(
         await get_url(
@@ -54,7 +88,7 @@ async def get_weekly(with_img=False, zh_tw=False):
     msg_list.append(
         I18NContext(
             "weekly.message.link",
-            img=MessageChain.assign(Url(imglink, trusted=True)) if imglink else locale.t("message.none"),
+            img=MessageChain.assign(Url(imglink)) if imglink else locale.t("message.none"),
             article=MessageChain.assign(
                 Url(f"https://zh.minecraft.wiki{page[0]}", trusted=True) if page else locale.t("message.none")
             ),
@@ -73,8 +107,6 @@ async def get_weekly(with_img=False, zh_tw=False):
 
 
 async def get_weekly_img(with_img=False, zh_tw=False):
-    from modules.wiki.utils.screenshot_image import generate_screenshot_v2
-
     # locale = Locale("zh_cn" if not zh_tw else "zh_tw")
     img = await generate_screenshot_v2(
         "https://zh.minecraft.wiki/w/Template:Mainpage_section_featured_article" + ("?variant=zh-tw" if zh_tw else ""),
@@ -99,17 +131,6 @@ async def get_weekly_img(with_img=False, zh_tw=False):
     return msg_
 
 
-async def get_teahouse_rss(*args, **kwargs):
-    """兼容 weekly-rss 的公开入口，同时延迟加载 RSS 解析依赖。"""
-    from .teahouse import get_rss
-
-    try:
-        content = await get_rss(*args, **kwargs)
-        return content
-    except Exception as e:
-        return str(I18NContext("message.error")) + str(e)
-
-
 wky = module("weekly", developers=["Dianliang233"], support_languages=["zh_cn", "zh_tw"], doc=True)
 
 
@@ -132,15 +153,27 @@ async def _(msg: Bot.MessageSession):
 
 @wky.command("teahouse {{I18N:weekly.help.teahouse}}")
 async def _(msg: Bot.MessageSession):
-    weekly = await get_teahouse_rss()
-    await msg.finish(weekly)
+    locale = _resolve_locale(msg)
+    weekly = await _fetch_rss_with_fallback(get_teahouse_rss, "teahouse", locale)
+    await _finish_text(msg, weekly)
 
 
 @wky.command("teahouse image {{I18N:weekly.help.teahouse}}")
 async def _(msg: Bot.MessageSession):
-    from core.utils.image import msgchain2image
+    locale = _resolve_locale(msg)
+    weekly = await _fetch_rss_with_fallback(get_teahouse_rss, "teahouse", locale)
+    await _finish_text_as_image(msg, weekly)
 
-    weekly = await get_teahouse_rss()
-    img = await msgchain2image(Plain(weekly), msg)
-    if img:
-        await msg.finish(img)
+
+@wky.command("ysarchives {{I18N:weekly.help.ysarchives}}")
+async def _(msg: Bot.MessageSession):
+    locale = _resolve_locale(msg)
+    weekly = await _fetch_rss_with_fallback(get_ysarchives_rss, "ysarchives", locale)
+    await _finish_text(msg, weekly)
+
+
+@wky.command("ysarchives image {{I18N:weekly.help.ysarchives}}")
+async def _(msg: Bot.MessageSession):
+    locale = _resolve_locale(msg)
+    weekly = await _fetch_rss_with_fallback(get_ysarchives_rss, "ysarchives", locale)
+    await _finish_text_as_image(msg, weekly)

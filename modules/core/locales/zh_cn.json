@@ -327,7 +327,7 @@
     "core.message.help.command_count": "${count} 条命令",
     "core.message.help.detail": "使用“${cmd}<模块名称>”查看详细信息。",
     "core.message.help.document": "你也可以通过查阅在线文档获取帮助：${url}",
-    "core.message.help.donate": "若你有经济实力，欢迎给孩子们打钱：${url}",
+    "core.message.help.donate": "本分支项目由有兽档案馆维护，项目地址参见：https://github.com/TopRealm/akari-bot\n如果你有能力，欢迎完善这个分支项目或小可主项目。",
     "core.message.help.header.locale": "语言：${language}",
     "core.message.help.header.permission.admin": "权限：{TERM:target}管理员",
     "core.message.help.header.permission.superuser": "权限：超级用户",

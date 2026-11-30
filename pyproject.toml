@@ -106,8 +106,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Teahouse-Studios/akari-bot"
-Issues = "https://github.com/Teahouse-Studios/akari-bot/issues"
+Homepage = "https://github.com/TopRealm/akari-bot"
+Issues = "https://github.com/TopRealm/akari-bot/issues"
 
 [dependency-groups]
 dev = ["ruff>=0.15.1", "pytest>=9.0.2"]
@@ -116,6 +116,9 @@ dev = ["ruff>=0.15.1", "pytest>=9.0.2"]
 testpaths = ["tests/unit"]
 markers = ["akari_timeout: 覆盖单个测试的超时秒数"]
 filterwarnings = ["ignore:cannot collect test class:pytest.PytestCollectionWarning"]
+
+[tool.uv]
+index-url = "https://mirrors.huaweicloud.com/repository/pypi/simple/"
 
 [tool.ruff]
 line-length = 120
